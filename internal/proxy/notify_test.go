@@ -64,22 +64,22 @@ func TestWatcherNotifications(t *testing.T) {
 	for _, ev := range evs {
 		got[ev]++
 	}
-	// Only maintainer gets protected_branch_updated; watcher cares about tags and
-	// developer discovers protected changes via PRs.
-	if got["protected_branch_updated@github.repo/acme/demo#maintainer"] != 1 {
-		t.Fatalf("want one protected_branch_updated for #maintainer, got %v", evs)
-	}
-	for _, role := range []string{"watcher", "developer"} {
+	// No role receives protected_branch_updated: protection only changes through
+	// maintainer's own merge (self-caused, audit log only).
+	for _, role := range []string{"watcher", "developer", "maintainer"} {
 		if got["protected_branch_updated@github.repo/acme/demo#"+role] != 0 {
 			t.Fatalf("%s must not receive protected_branch_updated: %v", role, evs)
 		}
 	}
-	// Tags go to watcher (release observer), developer (needs releases) and
-	// maintainer (operator).
-	for _, role := range []string{"watcher", "developer", "maintainer"} {
+	// Tags go to watcher (release observer) and developer (needs releases);
+	// maintainer's own tag creation is not echoed back.
+	for _, role := range []string{"watcher", "developer"} {
 		if got["tag_created@github.repo/acme/demo#"+role] != 1 {
 			t.Fatalf("want one tag_created for #%s, got %v", role, evs)
 		}
+	}
+	if got["tag_created@github.repo/acme/demo#maintainer"] != 0 {
+		t.Fatalf("maintainer must not receive self-caused tag_created: %v", evs)
 	}
 	// notify_events lists the fixed role set; watch_* methods no longer exist.
 	roles := arp.NewMemoryRoleStore()
@@ -239,13 +239,19 @@ func TestUnifiedEventsNoDuplicatesAndCoverage(t *testing.T) {
 	for _, ev := range delivered() {
 		counts[ev]++
 	}
-	// maintainer gets all PR/issue lifecycle events; developer only gets
-	// interaction events (no *_opened / *_updated broadcasts).
-	for _, evType := range []string{"issue_opened", "issue_commented", "issue_closed", "issue_reopened",
-		"pr_opened", "pr_commented", "pr_review_submitted", "pr_merged"} {
+	// maintainer only gets actionable inbound work: new PR + new/updated issue.
+	// Self-caused actions (own comment/review/merge/close/release/tag) are audit-only.
+	for _, evType := range []string{"issue_opened", "pr_opened"} {
 		key := evType + "@github.repo/acme/demo#maintainer"
 		if counts[key] != 1 {
 			t.Errorf("event %s count = %d, want 1 (all=%v)", key, counts[key], counts)
+		}
+	}
+	for _, evType := range []string{"issue_commented", "issue_closed", "issue_reopened",
+		"pr_commented", "pr_review_submitted", "pr_merged", "release_published", "tag_created"} {
+		key := evType + "@github.repo/acme/demo#maintainer"
+		if counts[key] != 0 {
+			t.Errorf("maintainer must not get self-caused %s: %v", key, counts)
 		}
 	}
 	for _, evType := range []string{"issue_opened", "issue_updated", "pr_opened", "pr_updated"} {
@@ -270,12 +276,9 @@ func TestUnifiedEventsNoDuplicatesAndCoverage(t *testing.T) {
 			t.Errorf("event %s count = %d, want 1 (all=%v)", key, counts[key], counts)
 		}
 	}
-	// release_published goes to maintainer only in the fixed role model.
-	if counts["release_published@github.repo/acme/demo#maintainer"] != 1 {
-		t.Errorf("release_published maintainer = %d, want 1", counts["release_published@github.repo/acme/demo#maintainer"])
-	}
-	if counts["release_published@github.repo/acme/demo#developer"] != 0 {
-		t.Errorf("release_published developer should be 0: %v", counts)
+	// release_published is self-caused by maintainer: audit-only, no role fan-out.
+	if counts["release_published@github.repo/acme/demo#maintainer"] != 0 || counts["release_published@github.repo/acme/demo#developer"] != 0 {
+		t.Errorf("release_published should not fan out to roles: %v", counts)
 	}
 	// bob authored issue #1 and PR #1; alice commented/reviewed/merged -> bob is mentioned.
 	// user_mentioned is published only on the PR/issue object resource (no agent/role fan-out).
@@ -300,8 +303,8 @@ func TestEventDispatcherResumesCursor(t *testing.T) {
 		return nil
 	}, 20*time.Millisecond, nil)
 	d.Drain(context.Background())
-	// repo_created -> maintainer only; tag_created -> watcher + developer + maintainer => 4 deliveries.
-	if len(got) != 4 {
+	// repo_created -> audit-only; tag_created -> watcher + developer => 2 deliveries.
+	if len(got) != 2 {
 		t.Fatalf("first drain got %v", got)
 	}
 	// new dispatcher (simulating restart) reads cursor and ignores old events
@@ -316,7 +319,7 @@ func TestEventDispatcherResumesCursor(t *testing.T) {
 	}
 	st.emitEvent("github.repo", "github.repo/acme/r", "tag_created", map[string]any{"tag": "v2"})
 	d2.Drain(context.Background())
-	if len(got) != 3 {
+	if len(got) != 2 {
 		t.Fatalf("after new event got %v", got)
 	}
 	for _, ev := range got {
@@ -363,23 +366,19 @@ func TestRoleNotificationSets(t *testing.T) {
 			t.Fatalf("developer must not have %s", k)
 		}
 	}
-	for _, k := range []string{"protected_branch_updated", "tag_created", "branch_protection_changed"} {
+	// maintainer: only actionable inbound work from others.
+	for _, k := range []string{"pr_opened", "issue_opened", "issue_updated"} {
 		if !m[k] {
 			t.Fatalf("maintainer missing %s", k)
 		}
 	}
-	if m["tag_pushed"] {
-		t.Fatal("tag_pushed should be unified into tag_created")
-	}
-	// maintainer: independent set, does NOT include raw branch/action events
-	for _, k := range []string{"tag_deleted", "release_published", "repo_deleted", "label_created", "hook_rejected", "pr_commented", "issue_commented"} {
-		if !m[k] {
-			t.Fatalf("maintainer missing %s", k)
-		}
-	}
-	for _, k := range []string{"branch_created", "branch_pushed", "branch_deleted", "action_run_completed", "action_run_queued"} {
+	for _, k := range []string{"protected_branch_updated", "branch_protection_changed", "tag_created", "tag_deleted",
+		"release_published", "release_deleted", "label_created", "label_updated", "label_deleted",
+		"repo_created", "repo_deleted", "hook_rejected", "repo_renamed", "mirror_created", "upstream_pushed",
+		"pr_commented", "pr_review_submitted", "pr_merged", "issue_commented",
+		"branch_created", "branch_pushed", "branch_deleted", "action_run_completed", "action_run_queued"} {
 		if m[k] {
-			t.Fatalf("maintainer must not have %s (object-routed)", k)
+			t.Fatalf("maintainer must not have %s", k)
 		}
 	}
 	// subaccount authors/actors are enriched in events and user_mentioned fired for others' interactions

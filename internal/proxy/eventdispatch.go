@@ -252,23 +252,15 @@ func RoleEventSet(role string) map[string]bool {
 			"issue_closed":    true, "issue_reopened": true, "issue_deleted": true,
 		}
 	case "maintainer":
-		// Repository operator: PR review/merge + issue management + release/label/
-		// repo lifecycle/security + protected/tag baselines + repo metadata.
-		// Does NOT receive raw branch_* pushes or developer-branch action runs
-		// (those belong to the branch/PR object resources).
+		// Maintainer only needs actionable inbound work from others: a new PR
+		// to review/merge, and new/updated issues to triage. Everything the
+		// maintainer does itself (merge, tag, release, label, repo edit,
+		// protection changes) is self-caused and is NOT echoed back as a
+		// notification; it stays in the events audit log instead.
 		return map[string]bool{
-			"protected_branch_updated":  true,
-			"tag_created":               true,
-			"branch_protection_changed": true,
-			"tag_deleted":               true,
-			"release_published":         true, "release_deleted": true,
-			"label_created": true, "label_updated": true, "label_deleted": true,
-			"repo_created": true, "repo_deleted": true, "hook_rejected": true,
-			"repo_renamed": true, "mirror_created": true, "upstream_pushed": true,
-			"pr_opened": true, "pr_updated": true, "pr_commented": true, "pr_review_submitted": true,
-			"pr_merged": true, "pr_closed": true, "pr_reopened": true, "pr_checks_updated": true,
-			"issue_opened": true, "issue_updated": true, "issue_commented": true,
-			"issue_closed": true, "issue_reopened": true, "issue_deleted": true,
+			"pr_opened":     true,
+			"issue_opened":  true,
+			"issue_updated": true,
 		}
 	}
 	return map[string]bool{}

@@ -399,16 +399,7 @@ var allowedEvents = map[string]map[string]bool{
 		"issue_closed":    true, "issue_reopened": true, "issue_deleted": true,
 	},
 	"maintainer": {
-		"protected_branch_updated": true, "tag_created": true, "branch_protection_changed": true,
-		"tag_deleted":       true,
-		"release_published": true, "release_deleted": true,
-		"label_created": true, "label_updated": true, "label_deleted": true,
-		"repo_created": true, "repo_deleted": true, "hook_rejected": true,
-		"repo_renamed": true, "mirror_created": true, "upstream_pushed": true,
-		"pr_opened": true, "pr_updated": true, "pr_commented": true, "pr_review_submitted": true,
-		"pr_merged": true, "pr_closed": true, "pr_reopened": true, "pr_checks_updated": true,
-		"issue_opened": true, "issue_updated": true, "issue_commented": true,
-		"issue_closed": true, "issue_reopened": true, "issue_deleted": true,
+		"pr_opened": true, "issue_opened": true, "issue_updated": true,
 	},
 }
 
