@@ -253,9 +253,19 @@ func TestUnifiedEventsNoDuplicatesAndCoverage(t *testing.T) {
 			t.Errorf("developer must not get %s: %v", evType, counts)
 		}
 	}
+	// developer no longer gets repo-wide PR/issue interaction broadcasts;
+	// these are delivered through the PR/issue object resource (object grant).
 	for _, evType := range []string{"issue_commented", "issue_closed", "issue_reopened",
 		"pr_commented", "pr_review_submitted", "pr_merged"} {
 		key := evType + "@github.repo/acme/demo#developer"
+		if counts[key] != 0 {
+			t.Errorf("developer must not get repo-wide %s: %v", key, counts)
+		}
+	}
+	// object resources receive the PR/issue interaction events once each.
+	for _, key := range []string{"pr_commented@github.pr/acme/demo/1", "pr_review_submitted@github.pr/acme/demo/1",
+		"pr_merged@github.pr/acme/demo/1", "issue_commented@github.issue/acme/demo/1",
+		"issue_closed@github.issue/acme/demo/1", "issue_reopened@github.issue/acme/demo/1"} {
 		if counts[key] != 1 {
 			t.Errorf("event %s count = %d, want 1 (all=%v)", key, counts[key], counts)
 		}

@@ -338,7 +338,15 @@ func EventTargets(rt, rid, evType string, payload any) []EventTarget {
 	if strings.HasPrefix(evType, "action_run_") {
 		return actionRunTargets(repoRID, payload)
 	}
+	// PR/issue interaction events are scoped to the object: the developer role
+	// resource does NOT receive a repo-wide broadcast of every comment/close on
+	// every PR/issue. The author/owner receives them via the object resource
+	// grant; maintainer still gets the repo-level view for review/merge.
+	objectScoped := isObjectScopedEvent(evType)
 	for _, r := range RolesForEvent(evType) {
+		if objectScoped && r == "developer" {
+			continue
+		}
 		out = append(out, EventTarget{"github.repo", RoleResourceID(repoRID, r)})
 	}
 	// Object-scoped resource (PR / issue): events carry its number.
@@ -379,6 +387,18 @@ func objectResourceID(repoRID, evType string, payload any) (EventTarget, bool) {
 		return EventTarget{"github.issue", "github.issue/" + owner + "/" + name + "/" + strconv.Itoa(num)}, true
 	}
 	return EventTarget{}, false
+}
+
+// isObjectScopedEvent reports whether an event belongs to a single PR/issue
+// and is delivered through that object resource rather than a repo-wide
+// developer broadcast.
+func isObjectScopedEvent(evType string) bool {
+	switch evType {
+	case "pr_commented", "pr_review_submitted", "pr_merged", "pr_closed", "pr_reopened", "pr_checks_updated",
+		"issue_commented", "issue_closed", "issue_reopened", "issue_deleted":
+		return true
+	}
+	return false
 }
 
 // actionRunTargets routes an action_run_* event by ref/PR/protection.
