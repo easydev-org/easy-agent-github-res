@@ -2,7 +2,7 @@ name: build
 
 on:
   push:
-    branches: [main]
+    branches: [main, feat/github-proxy]
     tags: ["v*"]
   pull_request:
   workflow_dispatch:
@@ -31,9 +31,22 @@ jobs:
       - name: Build container image
         run: docker build -t github-proxy:ci .
       - name: Push image to GHCR
-        if: github.event_name != 'pull_request' && startsWith(github.ref, 'refs/tags/v')
+        if: github.event_name != 'pull_request'
         run: |
           echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
-          IMAGE=ghcr.io/easydev-org/easy-agent-github-res:${GITHUB_REF_NAME}
-          docker tag github-proxy:ci "$IMAGE"
-          docker push "$IMAGE"
+          REPO=ghcr.io/easydev-org/easy-agent-github-res
+          # Immutable tag per commit, plus a moving branch/tag alias.
+          docker tag github-proxy:ci "$REPO:sha-${GITHUB_SHA::12}"
+          docker push "$REPO:sha-${GITHUB_SHA::12}"
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            docker tag github-proxy:ci "$REPO:${GITHUB_REF_NAME}"
+            docker push "$REPO:${GITHUB_REF_NAME}"
+          elif [[ "${GITHUB_REF}" == refs/heads/feat/github-proxy ]]; then
+            docker tag github-proxy:ci "$REPO:develop"
+            docker push "$REPO:develop"
+            docker tag github-proxy:ci "$REPO:latest"
+            docker push "$REPO:latest"
+          elif [[ "${GITHUB_REF}" == refs/heads/main ]]; then
+            docker tag github-proxy:ci "$REPO:main"
+            docker push "$REPO:main"
+          fi
