@@ -139,7 +139,7 @@ func TestPRAditAndGraphQLSearch(t *testing.T) {
 		t.Fatalf("missing label search = %v, want 0", n)
 	}
 	// PR search finds the PR (state open)
-	out = gqlDo(t, e, alice, qSearch, map[string]any{"owner": "acme", "repo": "demo", "type": "PR", "query": "repo:acme/demo state:open type:pr"})
+	out = gqlDo(t, e, alice, qSearch, map[string]any{"owner": "acme", "repo": "demo", "type": "ISSUE", "query": "repo:acme/demo state:open type:pr"})
 	if n := out["data"].(map[string]any)["search"].(map[string]any)["issueCount"].(float64); n != 1 {
 		t.Fatalf("PR search = %v, want 1", n)
 	}

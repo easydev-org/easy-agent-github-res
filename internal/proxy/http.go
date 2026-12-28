@@ -16,16 +16,21 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/graphql-go/graphql"
 )
 
 // Server is the local-only HTTP API (REST subset + Git Smart HTTP + admin).
 type Server struct {
-	st         *Store
-	adminToken string
-	host       string // advertised host for clone URLs
-	mu         sync.Mutex
-	locks      map[string]*sync.Mutex
-	out        *Outbound // shared outbound GitHub client (nil = no read-through/search)
+	st              *Store
+	adminToken      string
+	host            string // advertised host for clone URLs
+	mu              sync.Mutex
+	locks           map[string]*sync.Mutex
+	out             *Outbound // shared outbound GitHub client (nil = no read-through/search)
+	gqlOnce         sync.Once
+	gqlSchemaCached *graphql.Schema
+	gqlErr          error
 }
 
 func NewServer(st *Store, adminToken, host string) *Server {
@@ -216,6 +221,10 @@ func (s *Server) hOrgRepos(w http.ResponseWriter, r *http.Request, sub *Subaccou
 	if r.Method == http.MethodPost {
 		if roleLevel(sub.Role) < 20 {
 			writeErr(w, 403, "developer role required to create repos")
+			return
+		}
+		if org != sub.Account && !s.st.OrgWhitelisted(org) {
+			writeErr(w, 403, "not allowed to create repositories under "+org)
 			return
 		}
 		var body struct {

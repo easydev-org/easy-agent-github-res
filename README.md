@@ -16,12 +16,14 @@ Local-only **github-proxy** + ARP GitHub resource service for easy-agent.
   created through the proxy (`source=local`) or on repos/orgs explicitly added to the
   admin whitelist. Every other repo (e.g. mirrored upstream repos) is limited to
   `watcher`/`tourist` (read-only) for everyone, regardless of the subaccount role.
-- **Real `gh` CLI compatible**: HTTPS (`-tls-cert`/`-tls-key`), GraphQL shim for the
-  gh 2.46 queries (auth status, repo create/list/view/delete, issue/pr/run/workflow
-  views & mutations), plus REST endpoints gh uses. Responses are pruned to the
-  requested GraphQL fields so gh's strict decoder accepts them. (gh requires HTTPS
-  for enterprise hosts; `gh pr checkout` with a non-default port is a known gh
-  limitation.)
+- **Real `gh` CLI compatible**: HTTPS (`-tls-cert`/`-tls-key`), **real GraphQL**
+  execution via `graphql-go` against the **full GitHub public GraphQL schema**
+  (`internal/proxy/gqlschema/schema.graphql`, 76k lines; regenerated from
+  docs.github.com). Standard parsing/validation/introspection/variables/aliases/
+  fragments are handled by the engine; resolvers and mutations are wired to the
+  local Store. Unknown fields/arguments fail GraphQL validation with standard
+  errors; unsupported mutations return errors. (gh requires HTTPS for enterprise
+  hosts; `gh pr checkout` with a non-default port is a known gh limitation.)
 - **REST subset** under `/api/v3` for `lgh`: user, org/user repos, repo, branches, tags,
   contents, git refs, pulls (incl. comments/reviews/merge/close/reopen/checks/diff),
   issues, actions (runs/jobs/cancel/rerun/logs/workflows/dispatch), local-only search,
