@@ -152,10 +152,13 @@ func (s *Server) api(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// hUser returns the calling subaccount. The parent GitHub account name and any
+// real credentials are never exposed: only the local subaccount identity is.
 func (s *Server) hUser(w http.ResponseWriter, sub *Subaccount) {
 	writeJSON(w, 200, map[string]any{
 		"login": sub.Login, "id": sub.ID, "type": "User",
-		"name": sub.Login, "account": sub.Account, "role": sub.Role, "scope": sub.Scope,
+		"name": sub.Login, "role": sub.Role, "scope": sub.Scope,
+		"site_admin": false,
 	})
 }
 
@@ -238,10 +241,7 @@ func (s *Server) hRepo(w http.ResponseWriter, r *http.Request, sub *Subaccount, 
 				writeErr(w, 403, "maintainer role required (and repo must be whitelisted)")
 				return
 			}
-			_ = os.RemoveAll(s.st.RepoDir(owner, name))
-			_, _ = s.st.DB.Exec(`DELETE FROM repos WHERE owner=? AND name=?`, owner, name)
-			_, _ = s.st.DB.Exec(`DELETE FROM prs WHERE owner=? AND name=?`, owner, name)
-			_, _ = s.st.DB.Exec(`DELETE FROM issues WHERE owner=? AND name=?`, owner, name)
+			s.st.DeleteRepo(owner, name)
 			s.st.emitEvent("github.repo", "github.repo/"+owner+"/"+name, "repo_deleted", map[string]any{"actor": sub.Login})
 			w.WriteHeader(204)
 			return
@@ -714,11 +714,20 @@ func (s *Server) hPulls(w http.ResponseWriter, r *http.Request, sub *Subaccount,
 		s.repoEvent(owner, name, "pr_closed", map[string]any{"number": n, "merged": false, "actor": sub.Login})
 		writeJSON(w, 200, prJSON(owner, name, pr))
 	case "checks":
-		// checks summary = action runs for the PR head sha; local cache only
+		// checks summary = action runs for the PR head branch; local cache only
+		prs, _ := s.st.PRs(owner, name)
+		headRef := ""
+		for _, p := range prs {
+			if p.Number == n {
+				headRef = p.Head
+				break
+			}
+		}
 		runs, _ := s.st.Runs(owner, name)
 		var out []map[string]any
 		for _, run := range runs {
-			if run.Ref == "refs/pull/"+strconv.Itoa(n)+"/head" || run.Ref == "pull/"+strconv.Itoa(n) {
+			br := strings.TrimPrefix(run.Ref, "refs/heads/")
+			if run.Ref == "refs/pull/"+strconv.Itoa(n)+"/head" || run.Ref == "pull/"+strconv.Itoa(n) || (headRef != "" && br == headRef) {
 				out = append(out, map[string]any{"name": run.Workflow, "status": run.Status, "conclusion": run.Conclusion, "run_id": run.ID})
 			}
 		}
@@ -1350,10 +1359,7 @@ func (s *Server) admin(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, 404, err.Error())
 			return
 		}
-		_ = os.RemoveAll(s.st.RepoDir(owner, name))
-		_, _ = s.st.DB.Exec(`DELETE FROM repos WHERE owner=? AND name=?`, owner, name)
-		_, _ = s.st.DB.Exec(`DELETE FROM prs WHERE owner=? AND name=?`, owner, name)
-		_, _ = s.st.DB.Exec(`DELETE FROM issues WHERE owner=? AND name=?`, owner, name)
+		s.st.DeleteRepo(owner, name)
 		s.st.emitEvent("github.repo", "github.repo/"+owner+"/"+name, "repo_deleted", map[string]any{})
 		writeJSON(w, 200, map[string]any{"ok": true})
 	case p == "/events" && r.Method == http.MethodGet:
@@ -1379,15 +1385,44 @@ func (s *Server) admin(w http.ResponseWriter, r *http.Request) {
 		if roleLevel(eff) >= 20 && !s.st.RepoWhitelisted(b.Owner, b.Name) {
 			eff = "watcher"
 		}
-		// protect branches: refuse pushing to protected branches directly
+		if roleLevel(eff) < 20 {
+			writeJSON(w, 200, map[string]any{"ok": false, "reason": "watcher/tourist is read-only on this repo (not whitelisted and not created via proxy)"})
+			return
+		}
+		// tags: maintainer only (and only on whitelisted/local repos)
+		if strings.HasPrefix(b.Ref, "refs/tags/") {
+			if roleLevel(eff) < 30 {
+				writeJSON(w, 200, map[string]any{"ok": false, "reason": "maintainer role required to write tags"})
+				return
+			}
+			s.st.emitEvent("github.repo", "github.repo/"+b.Owner+"/"+b.Name, "tag_pushed",
+				map[string]any{"tag": strings.TrimPrefix(b.Ref, "refs/tags/"), "after_sha": b.NewSHA, "actor": b.Login})
+			writeJSON(w, 200, map[string]any{"ok": true})
+			return
+		}
+		if !strings.HasPrefix(b.Ref, "refs/heads/") {
+			writeJSON(w, 200, map[string]any{"ok": false, "reason": "only branch and tag refs may be pushed"})
+			return
+		}
 		branch := strings.TrimPrefix(b.Ref, "refs/heads/")
 		if s.st.repoProtected(b.Owner, b.Name)[branch] != nil {
 			writeJSON(w, 200, map[string]any{"ok": false, "reason": "protected branch " + branch + " cannot be pushed directly; open a PR"})
 			return
 		}
-		if roleLevel(eff) < 20 {
-			writeJSON(w, 200, map[string]any{"ok": false, "reason": "watcher/tourist is read-only on this repo (not whitelisted and not created via proxy)"})
-			return
+		creating := strings.Trim(b.OldSHA, "0") == ""
+		deleting := strings.Trim(b.NewSHA, "0") == ""
+		ownerLogin := s.st.BranchOwner(b.Owner, b.Name, branch)
+		if roleLevel(eff) < 30 && !creating {
+			if ownerLogin == "" || ownerLogin != b.Login {
+				writeJSON(w, 200, map[string]any{"ok": false, "reason": "only the branch owner or a maintainer can update/delete branch " + branch})
+				return
+			}
+		}
+		if creating && !deleting {
+			s.st.SetBranchOwner(b.Owner, b.Name, branch, b.Login)
+		}
+		if deleting {
+			_, _ = s.st.DB.Exec(`DELETE FROM branches_owner WHERE owner=? AND name=? AND branch=?`, b.Owner, b.Name, branch)
 		}
 		s.st.emitEvent("github.repo", "github.repo/"+b.Owner+"/"+b.Name, "branch_pushed",
 			map[string]any{"branch": branch, "after_sha": b.NewSHA, "before_sha": b.OldSHA, "actor": b.Login})
@@ -1454,8 +1489,11 @@ func (s *Server) gitHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	// Pre-receive hook calls back into the proxy with the pushing identity.
-	hookEnv := map[string]string{"GH_PROXY_HOOK_URL": s.host + "/admin/hook/pre-receive", "GH_PROXY_HOOK_TOKEN": s.adminToken, "GH_PROXY_USER": sub.Login, "GH_PROXY_ROLE": sub.Role}
+	// Pre-receive hook runs inside git-http-backend and receives the pushing
+	// identity via the per-request CGI environment (never process-global env).
+	_ = InstallHook(s.st.RepoDir(owner, name), s.host+"/admin/hook/pre-receive", s.adminToken)
+	// The hook has no server-side state: the per-request identity is passed
+	// via CGI env vars to git-http-backend, so concurrent pushes cannot mix.
 	h := &cgi.Handler{
 		Path: gitHTTPBackendPath(),
 		Env: []string{
@@ -1463,12 +1501,12 @@ func (s *Server) gitHTTP(w http.ResponseWriter, r *http.Request) {
 			"GIT_HTTP_EXPORT_ALL=1",
 			"REMOTE_USER=" + sub.Login,
 			"REMOTE_ADDR=127.0.0.1",
+			"GH_PROXY_OWNER=" + owner,
+			"GH_PROXY_NAME=" + name,
+			"GH_PROXY_USER=" + sub.Login,
+			"GH_PROXY_ROLE=" + sub.Role,
 		},
 		Args: []string{"http-backend"},
-	}
-	for k, v := range hookEnv {
-		h.Env = append(h.Env, k+"="+v)
-		_ = os.Setenv(k, v)
 	}
 	h.ServeHTTP(w, r)
 }
@@ -1507,12 +1545,13 @@ func cfgToken(r *http.Request) string {
 // hUserLookup serves GET /api/v3/users/<login> so tools like `gh repo create`
 // can tell whether the target is a user or an organization. Accounts with
 // subaccounts (or whitelisted orgs) are reported as Organization.
+// hUserLookup serves GET /api/v3/users/<login>. Only grouping accounts (the
+// local "org" names under which subaccounts live) are reported as
+// Organization; any other login is reported as an opaque User. Upstream
+// GitHub identities are never queried or leaked.
 func (s *Server) hUserLookup(w http.ResponseWriter, sub *Subaccount, login string) {
 	var cnt int
 	_ = s.st.DB.QueryRow(`SELECT COUNT(*) FROM subaccounts WHERE account=?`, login).Scan(&cnt)
-	if cnt == 0 {
-		_ = s.st.DB.QueryRow(`SELECT COUNT(*) FROM whitelist WHERE kind='org' AND value=?`, login).Scan(&cnt)
-	}
 	if cnt > 0 {
 		writeJSON(w, 200, map[string]any{"login": login, "id": 1, "type": "Organization", "name": login, "avatar_url": ""})
 		return

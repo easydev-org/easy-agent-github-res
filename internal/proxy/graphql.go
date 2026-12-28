@@ -12,7 +12,6 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
-	"os"
 	"regexp"
 	"strconv"
 	"strings"
@@ -208,6 +207,14 @@ func (s *Server) graphql(w0 http.ResponseWriter, r *http.Request) {
 			writeGraphQL(w, map[string]any{"createRepository": map[string]any{"repository": nil}}, gqlError{Message: "no target account for repository"})
 			return
 		}
+		if roleLevel(sub.Role) < 20 {
+			writeGraphQL(w, map[string]any{"createRepository": map[string]any{"repository": nil}}, gqlError{Message: "developer role required to create repositories"})
+			return
+		}
+		if owner != sub.Account && !s.st.OrgWhitelisted(owner) {
+			writeGraphQL(w, map[string]any{"createRepository": map[string]any{"repository": nil}}, gqlError{Message: "not allowed to create repositories under " + owner})
+			return
+		}
 		if err := s.st.Seed(owner, name, "main", desc); err != nil {
 			writeGraphQL(w, map[string]any{"createRepository": map[string]any{"repository": nil}}, gqlError{Message: err.Error()})
 			return
@@ -232,8 +239,7 @@ func (s *Server) graphql(w0 http.ResponseWriter, r *http.Request) {
 			writeGraphQL(w, map[string]any{"deleteRepository": nil}, gqlError{Message: "maintainer role required (and repo must be whitelisted)"})
 			return
 		}
-		_ = os.RemoveAll(s.st.RepoDir(owner, name))
-		_, _ = s.st.DB.Exec(`DELETE FROM repos WHERE owner=? AND name=?`, owner, name)
+		s.st.DeleteRepo(owner, name)
 		s.st.emitEvent("github.repo", "github.repo/"+owner+"/"+name, "repo_deleted", map[string]any{"actor": sub.Login})
 		writeGraphQL(w, map[string]any{"deleteRepository": map[string]any{"clientMutationId": nil}})
 		return
@@ -402,7 +408,9 @@ func defaultBranchOf(st *Store, owner, name string) string {
 }
 
 func (s *Server) gqlViewer(sub *Subaccount) map[string]any {
-	return map[string]any{"login": sub.Login, "name": sub.Login, "id": sub.ID, "type": "User", "avatarUrl": ""}
+	// Only the local subaccount identity is exposed (never the parent account).
+	return map[string]any{"login": sub.Login, "name": sub.Login, "id": sub.ID, "type": "User", "avatarUrl": "",
+		"__typename": "User"}
 }
 
 func (s *Server) gqlRepoObj(eff *Subaccount, repo Repo) map[string]any {
@@ -731,9 +739,19 @@ func (s *Server) gqlIssueMutation(w http.ResponseWriter, sub *Subaccount, q stri
 			"url": s.host + "/" + owner + "/" + name + "/issues/" + strconv.Itoa(n), "title": title, "body": body, "state": "OPEN"}}})
 	case strings.Contains(q, "updateIssue("):
 		id := getS("id")
-		num, _ := strconv.Atoi(strings.TrimPrefix(id, "I_"))
-		// find owning repo by id is not encoded; gh passes issue id only -> search
-		owner, name, title, body, state, author, ok := s.findIssueByNumber(num)
+		owner, name, num, ok := parseObjID(strings.TrimPrefix(id, "I_"))
+		var title, body, state, author string
+		if ok {
+			if err := s.st.DB.QueryRow(`SELECT title,body,state,author FROM issues WHERE owner=? AND name=? AND number=?`, owner, name, num).Scan(&title, &body, &state, &author); err != nil {
+				ok = false
+			}
+		}
+		if !ok {
+			// fallback for legacy ids
+			n2, _ := strconv.Atoi(strings.TrimPrefix(id, "I_"))
+			num = n2
+			owner, name, title, body, state, author, ok = s.findIssueByNumber(num)
+		}
 		if !ok {
 			writeGraphQL(w, nil, gqlError{Message: "issue not found"})
 			return

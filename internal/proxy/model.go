@@ -509,27 +509,30 @@ func (s *Store) TriggerRun(owner, name, workflow, ref string, inputs map[string]
 
 func (s *Store) TriggerRunAs(owner, name, workflow, ref string, inputs map[string]string, actor string) (ActionRun, error) {
 	dir := s.RepoDir(owner, name)
+	if _, err := s.Repo2(owner, name); err != nil {
+		return ActionRun{}, err
+	}
 	if RefSHA(dir, "refs/heads/"+ref) == "" && RefSHA(dir, "refs/tags/"+ref) == "" {
 		return ActionRun{}, fmt.Errorf("ref %s not found", ref)
-	}
-	n, err := s.nextCounter(owner, name, "run")
-	if err != nil {
-		return ActionRun{}, err
 	}
 	in, _ := json.Marshal(inputs)
 	if inputs == nil {
 		in = []byte("{}")
 	}
-	if _, err := s.DB.Exec(`INSERT INTO action_runs(id,owner,name,workflow,ref,head_sha,status,actor,inputs_json,created_at,sync_state)
-		VALUES(?,?,?,?,?,?,?,?,?,?, 'pending_dispatch')`,
-		n, owner, name, workflow, ref, RefSHA(dir, "refs/heads/"+ref), "queued", actor, string(in), nowRFC()); err != nil {
+	// Let SQLite assign the global run id: action_runs.id is the primary key
+	// shared across repositories, so per-repo counters would collide.
+	res, err := s.DB.Exec(`INSERT INTO action_runs(owner,name,workflow,ref,head_sha,status,actor,inputs_json,created_at,sync_state)
+		VALUES(?,?,?,?,?,?,?,?,?, 'pending_dispatch')`,
+		owner, name, workflow, ref, RefSHA(dir, "refs/heads/"+ref), "queued", actor, string(in), nowRFC())
+	if err != nil {
 		return ActionRun{}, err
 	}
+	n, _ := res.LastInsertId()
 	if _, err := s.DB.Exec(`INSERT INTO outbox(kind,payload_json,created_at) VALUES('dispatch',?,?)`,
 		fmt.Sprintf(`{"run_id":%d,"owner":%q,"name":%q,"workflow":%q,"ref":%q}`, n, owner, name, workflow, ref), nowRFC()); err != nil {
 		return ActionRun{}, err
 	}
-	return ActionRun{ID: int64(n), Workflow: workflow, Ref: ref, Status: "queued"}, nil
+	return ActionRun{ID: n, Workflow: workflow, Ref: ref, Status: "queued"}, nil
 }
 
 func (s *Store) CancelRun(owner, name string, runID int64) error {

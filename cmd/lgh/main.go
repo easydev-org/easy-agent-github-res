@@ -321,8 +321,18 @@ func cmdAuth(sub string, args []string) {
 		if cfg.AdminToken == "" && flags["admin-token"] != "" {
 			cfg.AdminToken = flags["admin-token"]
 		}
+		if cfg.Token == "" {
+			fail(fmt.Errorf("lgh auth login requires --token (a subaccount token created by the proxy admin)"))
+		}
+		// Verify the token against the proxy and only persist valid subaccount tokens.
+		b, code, err := apiReq("GET", "/user", nil, false)
+		if err != nil {
+			fail(fmt.Errorf("login failed: %w", err))
+		}
+		_ = code
+		u := decode(b).(map[string]any)
 		saveConfig()
-		fmt.Println("saved credentials for", cfg.Host)
+		fmt.Printf("logged in to %s as subaccount %v (role: %v)\n", cfg.Host, u["login"], u["role"])
 	case "token":
 		fmt.Println(cfg.Token)
 	case "status", "":
@@ -334,7 +344,7 @@ func cmdAuth(sub string, args []string) {
 			return
 		}
 		u := decode(b).(map[string]any)
-		fmt.Printf("host: %s\nauthenticated: yes\nlogin: %v\naccount: %v\nrole: %v\n", cfg.Host, u["login"], u["account"], u["role"])
+		fmt.Printf("host: %s\nauthenticated: yes\nlogin: %v\nrole: %v\n", cfg.Host, u["login"], u["role"])
 	default:
 		fail(fmt.Errorf("unknown auth subcommand %q", sub))
 	}

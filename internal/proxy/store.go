@@ -331,6 +331,13 @@ func (s *Store) RepoIsLocal(owner, name string) bool {
 // RepoWhitelisted reports whether maintainer/developer privileges are allowed
 // on owner/name: true if the repo was created via the proxy, or its repo or
 // org is explicitly whitelisted. Everything else is limited to watcher/tourist.
+// OrgWhitelisted reports whether the org itself is on the whitelist.
+func (s *Store) OrgWhitelisted(org string) bool {
+	var n int
+	_ = s.DB.QueryRow(`SELECT COUNT(*) FROM whitelist WHERE kind='org' AND value=?`, org).Scan(&n)
+	return n > 0
+}
+
 func (s *Store) RepoWhitelisted(owner, name string) bool {
 	if s.RepoIsLocal(owner, name) {
 		return true
@@ -339,4 +346,21 @@ func (s *Store) RepoWhitelisted(owner, name string) bool {
 	_ = s.DB.QueryRow(`SELECT COUNT(*) FROM whitelist WHERE (kind='repo' AND value=?) OR (kind='org' AND value=?)`,
 		owner+"/"+name, owner).Scan(&n)
 	return n > 0
+}
+
+// DeleteRepo removes the bare repository and all metadata rows owned by it.
+func (s *Store) DeleteRepo(owner, name string) {
+	_ = os.RemoveAll(s.RepoDir(owner, name))
+	s.DB.Exec(`DELETE FROM repos WHERE owner=? AND name=?`, owner, name)
+	s.DB.Exec(`DELETE FROM branches_owner WHERE owner=? AND name=?`, owner, name)
+	s.DB.Exec(`DELETE FROM comments WHERE owner=? AND name=?`, owner, name)
+	s.DB.Exec(`DELETE FROM reviews WHERE owner=? AND name=?`, owner, name)
+	s.DB.Exec(`DELETE FROM prs WHERE owner=? AND name=?`, owner, name)
+	s.DB.Exec(`DELETE FROM issue_comments WHERE owner=? AND name=?`, owner, name)
+	s.DB.Exec(`DELETE FROM issues WHERE owner=? AND name=?`, owner, name)
+	s.DB.Exec(`DELETE FROM action_logs WHERE run_id IN (SELECT id FROM action_runs WHERE owner=? AND name=?)`, owner, name)
+	s.DB.Exec(`DELETE FROM action_jobs WHERE run_id IN (SELECT id FROM action_runs WHERE owner=? AND name=?)`, owner, name)
+	s.DB.Exec(`DELETE FROM action_runs WHERE owner=? AND name=?`, owner, name)
+	s.DB.Exec(`DELETE FROM counters WHERE owner=? AND name=?`, owner, name)
+	s.DB.Exec(`DELETE FROM watches WHERE resource_id=?`, "github.repo/"+owner+"/"+name)
 }

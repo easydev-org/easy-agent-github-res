@@ -440,3 +440,152 @@ func TestWhitelistGitPush(t *testing.T) {
 		t.Fatalf("push after whitelist failed: %v\n%s", err, out)
 	}
 }
+
+func TestPushHookEnforced(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not installed")
+	}
+	e := newTestEnv(t)
+	maint := e.subaccount("acme", "alice", "maintainer")
+	dev1 := e.subaccount("acme", "bob", "developer")
+	dev2 := e.subaccount("acme", "dave", "developer")
+	e.st.Seed("acme", "hooked", "main", "", "main")
+	work := t.TempDir()
+	runGit := func(dir string, args ...string) (string, error) {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@t", "GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@t")
+		o, err := cmd.CombinedOutput()
+		return string(o), err
+	}
+	authURL := func(tok string) string {
+		return strings.Replace(e.http.URL+"/acme/hooked.git", "http://", "http://x:"+tok+"@", 1)
+	}
+	if _, err := runGit(work, "clone", authURL(dev1), "r"); err != nil {
+		t.Fatal(err)
+	}
+	repo := filepath.Join(work, "r")
+	runGit(repo, "config", "user.name", "bob")
+	runGit(repo, "config", "user.email", "bob@t")
+	// 1. direct push to protected main is rejected by the installed pre-receive hook
+	if err := os.WriteFile(filepath.Join(repo, "a.txt"), []byte("a\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(repo, "add", ".")
+	runGit(repo, "commit", "-m", "direct")
+	if out, err := runGit(repo, "push", authURL(maint), "HEAD:main"); err == nil {
+		t.Fatalf("push to protected main should be rejected:\n%s", out)
+	} else if !strings.Contains(out, "protected branch") {
+		t.Fatalf("unexpected rejection message:\n%s", out)
+	}
+	// 2. dev creates feature branch (owner recorded)
+	if out, err := runGit(repo, "push", authURL(dev1), "HEAD:refs/heads/feat/bob"); err != nil {
+		t.Fatalf("create branch failed: %v\n%s", err, out)
+	}
+	if got := e.st.BranchOwner("acme", "hooked", "feat/bob"); got != "bob" {
+		t.Fatalf("branch owner = %q, want bob", got)
+	}
+	// 3. another developer cannot update or delete bob's branch
+	if err := os.WriteFile(filepath.Join(repo, "a.txt"), []byte("b\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(repo, "add", ".")
+	runGit(repo, "commit", "-m", "update")
+	if out, err := runGit(repo, "push", authURL(dev2), "HEAD:refs/heads/feat/bob"); err == nil {
+		t.Fatalf("dave push to bob's branch should be rejected:\n%s", out)
+	} else if !strings.Contains(out, "branch owner") {
+		t.Fatalf("unexpected rejection:\n%s", out)
+	}
+	if out, err := runGit(repo, "push", authURL(dev2), ":refs/heads/feat/bob"); err == nil {
+		t.Fatalf("dave delete of bob's branch should be rejected:\n%s", out)
+	} else if !strings.Contains(out, "branch owner") {
+		t.Fatalf("unexpected rejection:\n%s", out)
+	}
+	// 4. bob can update his own branch
+	if out, err := runGit(repo, "push", authURL(dev1), "HEAD:refs/heads/feat/bob"); err != nil {
+		t.Fatalf("owner push failed: %v\n%s", err, out)
+	}
+	// 5. tags require maintainer
+	if out, err := runGit(repo, "push", authURL(dev1), "HEAD:refs/tags/v1"); err == nil {
+		t.Fatalf("developer tag should be rejected:\n%s", out)
+	}
+	if out, err := runGit(repo, "push", authURL(maint), "HEAD:refs/tags/v1"); err != nil {
+		t.Fatalf("maintainer tag failed: %v\n%s", err, out)
+	}
+}
+
+func TestActionRunIDsAcrossRepos(t *testing.T) {
+	e := newTestEnv(t)
+	e.st.Seed("acme", "r1", "main", "")
+	e.st.Seed("acme", "r2", "main", "")
+	r1, err := e.st.TriggerRun("acme", "r1", "ci.yml", "main", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r2, err := e.st.TriggerRun("acme", "r2", "ci.yml", "main", nil)
+	if err != nil {
+		t.Fatalf("second repo run failed: %v", err)
+	}
+	if r1.ID == r2.ID || r2.ID == 0 {
+		t.Fatalf("run ids must be globally unique: r1=%d r2=%d", r1.ID, r2.ID)
+	}
+}
+
+func TestGraphQLCreateRepoPermissions(t *testing.T) {
+	e := newTestEnv(t)
+	watcher := e.subaccount("acme", "carol", "watcher")
+	dev := e.subaccount("acme", "bob", "developer")
+	gql := func(tok, q string, vars map[string]any) map[string]any {
+		body, _ := json.Marshal(map[string]any{"query": q, "variables": vars})
+		req, _ := http.NewRequest("POST", e.http.URL+"/api/graphql", bytes.NewReader(body))
+		req.Header.Set("Authorization", "token "+tok)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var out map[string]any
+		_ = json.NewDecoder(resp.Body).Decode(&out)
+		return out
+	}
+	q := `mutation CreateRepository($input: CreateRepositoryInput!) { createRepository(input: $input) { repository { id name } } }`
+	hasErrs := func(out map[string]any) bool {
+		errs, _ := out["errors"].([]any)
+		return len(errs) > 0
+	}
+	// watcher cannot create
+	out := gql(watcher, q, map[string]any{"input": map[string]any{"name": "nope", "visibility": "PUBLIC"}})
+	if !hasErrs(out) {
+		t.Fatalf("watcher createRepository should fail: %v", out)
+	}
+	if _, err := e.st.Repo2("acme", "nope"); err == nil {
+		t.Fatal("repo should not exist")
+	}
+	// developer can create under own account
+	out = gql(dev, q, map[string]any{"input": map[string]any{"name": "ok", "visibility": "PUBLIC"}})
+	if hasErrs(out) {
+		t.Fatalf("developer createRepository failed: %v", out)
+	}
+	if _, err := e.st.Repo2("acme", "ok"); err != nil {
+		t.Fatalf("repo acme/ok missing: %v", err)
+	}
+	// developer cannot create under an arbitrary non-whitelisted org
+	e.st.CreateSubaccount("otheracct", "eve", "developer", "", "")
+	eve, _ := e.st.SubaccountByTokenOrLogin("eve")
+	out = gql(eve.Token, q, map[string]any{"input": map[string]any{"name": "evil", "owner": "otherorg", "visibility": "PUBLIC"}})
+	if !hasErrs(out) {
+		t.Fatalf("createRepository under foreign org should fail: %v", out)
+	}
+	if _, err := e.st.Repo2("otherorg", "evil"); err == nil {
+		t.Fatal("repo otherorg/evil should not exist")
+	}
+	// whitelisted org is allowed
+	e.adminReq("POST", "/whitelist", map[string]any{"kind": "org", "value": "partners"})
+	out = gql(dev, q, map[string]any{"input": map[string]any{"name": "shared", "owner": "partners", "visibility": "PUBLIC"}})
+	if hasErrs(out) {
+		t.Fatalf("createRepository under whitelisted org failed: %v", out)
+	}
+	if _, err := e.st.Repo2("partners", "shared"); err != nil {
+		t.Fatalf("repo partners/shared missing: %v", err)
+	}
+}
