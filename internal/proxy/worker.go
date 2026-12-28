@@ -294,7 +294,8 @@ func (w *Worker) dispatch(ctx context.Context, payload string) error {
 		}
 		// workflow_dispatch returns 204 with no run id; find the created run on next poll.
 		upstreamURL = fmt.Sprintf("https://github.com/%s/%s/actions", p.Owner, p.Name)
-		_, _ = w.st.DB.Exec(`UPDATE action_runs SET sync_state='dispatched', sync_error='', url=?, last_synced_at=? WHERE id=?`, upstreamURL, nowRFC(), p.RunID)
+		_, _ = w.st.DB.Exec(`UPDATE action_runs SET sync_state='dispatched', sync_error='', url=?, dispatch_started_at=?, last_synced_at=? WHERE id=?`,
+			upstreamURL, time.Now().UTC().Add(-2*time.Second).Format(time.RFC3339), nowRFC(), p.RunID)
 	} else {
 		_, _ = w.st.DB.Exec(`UPDATE action_runs SET sync_state='awaiting_github_token', sync_error='no github token configured; workflow not dispatched' WHERE id=?`, p.RunID)
 	}
@@ -337,7 +338,7 @@ func (w *Worker) setGH(req *http.Request, tok string) {
 // syncRuns polls GitHub for runs that were dispatched and updates local cache
 // (status, jobs, conclusion, logs).
 func (w *Worker) syncRuns(ctx context.Context) {
-	rows, err := w.st.DB.Query(`SELECT id,owner,name,workflow,ref,upstream_run_id FROM action_runs
+	rows, err := w.st.DB.Query(`SELECT id,owner,name,workflow,ref,upstream_run_id,dispatch_started_at FROM action_runs
 		WHERE sync_state IN ('dispatched','pending_dispatch') AND status NOT IN ('completed') ORDER BY id LIMIT 50`)
 	if err != nil {
 		return
@@ -346,11 +347,12 @@ func (w *Worker) syncRuns(ctx context.Context) {
 		id                   int64
 		owner, name, wf, ref string
 		upID                 int64
+		started              string
 	}
 	var runs []runRow
 	for rows.Next() {
 		var r runRow
-		if rows.Scan(&r.id, &r.owner, &r.name, &r.wf, &r.ref, &r.upID) == nil {
+		if rows.Scan(&r.id, &r.owner, &r.name, &r.wf, &r.ref, &r.upID, &r.started) == nil {
 			runs = append(runs, r)
 		}
 	}
@@ -361,25 +363,37 @@ func (w *Worker) syncRuns(ctx context.Context) {
 			continue
 		}
 		if r.upID == 0 {
-			// Look up the most recent workflow_dispatch run for this workflow/branch.
-			upID := w.findRun(ctx, tok, r.owner, r.name, r.wf, strings.TrimPrefix(r.ref, "refs/heads/"))
+			// Match an unclaimed workflow_dispatch run created after dispatch.
+			since := time.Time{}
+			if t, err := time.Parse(time.RFC3339, r.started); err == nil {
+				since = t
+			}
+			upID, upURL, matchedBy := w.findRun(ctx, tok, r.owner, r.name, r.wf, strings.TrimPrefix(r.ref, "refs/heads/"), since, r.id)
 			if upID == 0 {
+				_, _ = w.st.DB.Exec(`UPDATE action_runs SET sync_error=? WHERE id=? AND sync_error=''`,
+					"waiting for GitHub to create the run (still queued upstream)", r.id)
 				continue
 			}
-			_, _ = w.st.DB.Exec(`UPDATE action_runs SET upstream_run_id=? WHERE id=?`, upID, r.id)
+			var attempt int
+			_ = w.st.DB.QueryRow(`SELECT attempt FROM action_runs WHERE id=?`, r.id).Scan(&attempt)
+			w.st.MapRun(r.id, upID, upURL, matchedBy, attempt)
 			r.upID = upID
 		}
 		w.fetchRun(ctx, tok, r.owner, r.name, r.id, r.upID)
 	}
 }
 
-func (w *Worker) findRun(ctx context.Context, tok, owner, name, wf, branch string) int64 {
-	url := fmt.Sprintf("%s/repos/%s/%s/actions/runs?event=workflow_dispatch&per_page=20", w.apiBase, owner, name)
+// findRun locates the GitHub run created by a workflow_dispatch. It only
+// considers runs created at/after `since` that are not already mapped to a
+// different local run, preferring exact workflow path + branch + head SHAs.
+// Returns (run id, html url, match kind).
+func (w *Worker) findRun(ctx context.Context, tok, owner, name, wf, branch string, since time.Time, localID int64) (int64, string, string) {
+	url := fmt.Sprintf("%s/repos/%s/%s/actions/runs?event=workflow_dispatch&per_page=30", w.apiBase, owner, name)
 	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	w.setGH(req, tok)
 	resp, err := w.client.Do(req)
 	if err != nil {
-		return 0
+		return 0, "", ""
 	}
 	defer resp.Body.Close()
 	var out struct {
@@ -387,6 +401,9 @@ func (w *Worker) findRun(ctx context.Context, tok, owner, name, wf, branch strin
 			ID         int64  `json:"id"`
 			Path       string `json:"path"`
 			HeadBranch string `json:"head_branch"`
+			HeadSHA    string `json:"head_sha"`
+			HTMLURL    string `json:"html_url"`
+			CreatedAt  string `json:"created_at"`
 		} `json:"workflow_runs"`
 	}
 	_ = json.NewDecoder(resp.Body).Decode(&out)
@@ -395,13 +412,51 @@ func (w *Worker) findRun(ctx context.Context, tok, owner, name, wf, branch strin
 	if strings.Contains(wf, "/") {
 		want = strings.TrimSuffix(strings.TrimSuffix(wf, ".yml"), ".yaml")
 	}
+	var headSHA string
+	_ = w.st.DB.QueryRow(`SELECT head_sha FROM action_runs WHERE id=?`, localID).Scan(&headSHA)
+	candidates := make([]struct {
+		id, prio int64
+		url, by  string
+	}, 0)
 	for _, r := range out.WorkflowRuns {
 		rp := strings.TrimSuffix(strings.TrimSuffix(r.Path, ".yml"), ".yaml")
-		if rp == want && (r.HeadBranch == branch || branch == "") {
-			return r.ID
+		if rp != want {
+			continue
+		}
+		if branch != "" && r.HeadBranch != branch {
+			continue
+		}
+		if !since.IsZero() {
+			if ct, err := time.Parse(time.RFC3339, r.CreatedAt); err == nil && ct.Before(since) {
+				continue
+			}
+		}
+		// The upstream run must not already be mapped to another local run.
+		var mappedLocal int64
+		_ = w.st.DB.QueryRow(`SELECT local_run_id FROM run_id_map WHERE upstream_run_id=?`, r.ID).Scan(&mappedLocal)
+		if mappedLocal != 0 && mappedLocal != localID {
+			continue
+		}
+		prio := int64(1)
+		if headSHA != "" && r.HeadSHA == headSHA {
+			prio = 2
+		}
+		candidates = append(candidates, struct {
+			id, prio int64
+			url, by  string
+		}{r.ID, prio, r.HTMLURL, map[string]string{"1": "heuristic", "2": "sha"}[fmt.Sprint(prio)]})
+	}
+	if len(candidates) == 0 {
+		return 0, "", ""
+	}
+	// newest matching (highest prio, then highest id)
+	best := candidates[0]
+	for _, c := range candidates[1:] {
+		if c.prio > best.prio || (c.prio == best.prio && c.id > best.id) {
+			best = c
 		}
 	}
-	return 0
+	return best.id, best.url, best.by
 }
 
 func (w *Worker) fetchRun(ctx context.Context, tok, owner, name string, localID, upID int64) {
@@ -442,6 +497,7 @@ func (w *Worker) fetchRun(ctx context.Context, tok, owner, name string, localID,
 	}
 	_, _ = w.st.DB.Exec(`UPDATE action_runs SET status=?, conclusion=?, url=?, duration_s=?, last_synced_at=?, sync_error='' WHERE id=?`,
 		r.Status, concl, r.HTMLURL, dur, nowRFC(), localID)
+	_, _ = w.st.DB.Exec(`UPDATE run_id_map SET upstream_url=? WHERE local_run_id=? AND upstream_run_id=?`, r.HTMLURL, localID, upID)
 	w.fetchJobs(ctx, tok, owner, name, localID, upID)
 	if r.Status == "completed" {
 		w.fetchLogs(ctx, tok, owner, name, localID, upID)

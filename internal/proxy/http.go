@@ -1122,10 +1122,15 @@ func (s *Server) hActions(w http.ResponseWriter, r *http.Request, sub *Subaccoun
 			return
 		}
 		if len(rest) >= 2 {
-			id, err := strconv.ParseInt(rest[1], 10, 64)
+			rawID, err := strconv.ParseInt(rest[1], 10, 64)
 			if err != nil {
 				writeErr(w, 404, "bad run id")
 				return
+			}
+			id := rawID
+			// Accept either a local proxy run id or an upstream GitHub run id.
+			if lid, _, ok := s.st.ResolveRun(owner, name, rawID); ok {
+				id = lid
 			}
 			if len(rest) == 2 && r.Method == http.MethodGet {
 				runs, _ := s.st.Runs(owner, name)
@@ -1142,6 +1147,12 @@ func (s *Server) hActions(w http.ResponseWriter, r *http.Request, sub *Subaccoun
 						}
 						rows.Close()
 						out["jobs"] = jobs
+						if rawID != id {
+							out["resolved_from_upstream"] = true
+						}
+						if maps := s.st.RunMappings(id); len(maps) > 0 {
+							out["upstream_runs"] = maps
+						}
 						writeJSON(w, 200, out)
 						return
 					}
@@ -1327,8 +1338,17 @@ func (s *Server) hActions(w http.ResponseWriter, r *http.Request, sub *Subaccoun
 
 func runJSON(r ActionRun) map[string]any {
 	branch := strings.TrimPrefix(r.Ref, "refs/heads/")
+	attempt := r.Attempt
+	if attempt <= 0 {
+		attempt = 1
+	}
+	upURL := ""
+	if r.UpstreamRunID != 0 {
+		upURL = fmt.Sprintf("https://github.com/actions/runs/%d", r.UpstreamRunID)
+	}
 	return map[string]any{
-		"id": r.ID, "run_id": r.ID, "run_number": r.ID, "run_attempt": 1,
+		"id": r.ID, "run_id": r.ID, "run_number": r.ID, "run_attempt": attempt,
+		"upstream_run_id": r.UpstreamRunID, "upstream_run_url": upURL,
 		"name": r.Workflow, "workflow_id": 1, "workflow": r.Workflow, "head_branch": branch, "head_sha": "",
 		"status": r.Status, "conclusion": r.Conclusion, "html_url": r.URL, "duration_s": r.DurationS,
 		"display_title": r.Workflow + " (" + r.Ref + ")",

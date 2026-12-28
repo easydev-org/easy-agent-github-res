@@ -149,6 +149,13 @@ CREATE TABLE IF NOT EXISTS issue_labels (
   owner TEXT NOT NULL, name TEXT NOT NULL, issue_number INTEGER NOT NULL, label_name TEXT NOT NULL,
   PRIMARY KEY (owner, name, issue_number, label_name)
 );
+CREATE TABLE IF NOT EXISTS run_id_map (
+  local_run_id INTEGER NOT NULL, upstream_run_id INTEGER NOT NULL,
+  upstream_url TEXT NOT NULL DEFAULT '', attempt INTEGER NOT NULL DEFAULT 1,
+  matched_by TEXT NOT NULL DEFAULT 'dispatch', created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  PRIMARY KEY (local_run_id, upstream_run_id, attempt)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_run_map_upstream ON run_id_map(upstream_run_id);
 CREATE TABLE IF NOT EXISTS search_cache (
   key TEXT PRIMARY KEY, response_json TEXT NOT NULL, fetched_at TEXT NOT NULL
 );
@@ -193,6 +200,18 @@ func Open(dir string) (*Store, error) {
 			if _, err := db.Exec(`ALTER TABLE repos ADD COLUMN ` + col.name + ` ` + col.def); err != nil {
 				db.Close()
 				return nil, fmt.Errorf("migrate repos.%s: %w", col.name, err)
+			}
+		}
+	}
+	for _, col := range []struct{ name, def string }{
+		{"dispatch_started_at", "TEXT NOT NULL DEFAULT ''"},
+	} {
+		var cnt int
+		_ = db.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('action_runs') WHERE name=?`, col.name).Scan(&cnt)
+		if cnt == 0 {
+			if _, err := db.Exec(`ALTER TABLE action_runs ADD COLUMN ` + col.name + ` ` + col.def); err != nil {
+				db.Close()
+				return nil, fmt.Errorf("migrate action_runs.%s: %w", col.name, err)
 			}
 		}
 	}
@@ -496,4 +515,71 @@ func (s *Store) checkWritable(owner, name string) error {
 		return fmt.Errorf("external repository %s/%s is read-only; create a new local repository via the proxy to make changes", owner, name)
 	}
 	return nil
+}
+
+// Run mapping helpers (local proxy run id <-> GitHub upstream run id).
+
+// MapRun records (or refreshes) the mapping local run -> upstream run.
+func (s *Store) MapRun(localID, upID int64, url, matchedBy string, attempt int) {
+	if localID == 0 || upID == 0 {
+		return
+	}
+	if attempt <= 0 {
+		attempt = 1
+	}
+	if matchedBy == "" {
+		matchedBy = "dispatch"
+	}
+	// An upstream run may only map to one local run: drop a stale mapping if the
+	// same upstream id was previously attached to another local run.
+	_, _ = s.DB.Exec(`DELETE FROM run_id_map WHERE upstream_run_id=? AND local_run_id<>?`, upID, localID)
+	_, _ = s.DB.Exec(`INSERT INTO run_id_map(local_run_id,upstream_run_id,upstream_url,attempt,matched_by,created_at)
+		VALUES(?,?,?,?,?,?)
+		ON CONFLICT(local_run_id,upstream_run_id,attempt) DO UPDATE SET upstream_url=excluded.upstream_url, matched_by=excluded.matched_by`,
+		localID, upID, url, attempt, matchedBy, nowRFC())
+	_, _ = s.DB.Exec(`UPDATE action_runs SET upstream_run_id=?, url=CASE WHEN url='' THEN ? ELSE url END WHERE id=?`, upID, url, localID)
+}
+
+// LocalRunByUpstream resolves a GitHub run id to the local proxy run id.
+func (s *Store) LocalRunByUpstream(owner, name string, upID int64) (int64, bool) {
+	var localID int64
+	err := s.DB.QueryRow(`SELECT m.local_run_id FROM run_id_map m JOIN action_runs r ON r.id=m.local_run_id
+		WHERE m.upstream_run_id=? AND r.owner=? AND r.name=?`, upID, owner, name).Scan(&localID)
+	if err != nil {
+		return 0, false
+	}
+	return localID, true
+}
+
+// ResolveRun accepts either a local proxy run id or an upstream GitHub run id
+// and returns the local run id (and true if it was an upstream id).
+func (s *Store) ResolveRun(owner, name string, id int64) (localID int64, viaUpstream bool, ok bool) {
+	var n int
+	_ = s.DB.QueryRow(`SELECT COUNT(*) FROM action_runs WHERE owner=? AND name=? AND id=?`, owner, name, id).Scan(&n)
+	if n > 0 {
+		return id, false, true
+	}
+	if lid, found := s.LocalRunByUpstream(owner, name, id); found {
+		return lid, true, true
+	}
+	return 0, false, false
+}
+
+// RunMappings returns all historical mappings for a local run.
+func (s *Store) RunMappings(localID int64) []map[string]any {
+	rows, err := s.DB.Query(`SELECT upstream_run_id,upstream_url,attempt,matched_by,created_at FROM run_id_map WHERE local_run_id=? ORDER BY attempt, created_at`, localID)
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+	var out []map[string]any
+	for rows.Next() {
+		var uid int64
+		var url, by, at string
+		var attempt int
+		if rows.Scan(&uid, &url, &attempt, &by, &at) == nil {
+			out = append(out, map[string]any{"upstream_run_id": uid, "upstream_url": url, "attempt": attempt, "matched_by": by, "created_at": at})
+		}
+	}
+	return out
 }

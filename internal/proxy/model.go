@@ -59,14 +59,17 @@ type Review struct {
 	Body     string `json:"body,omitempty"`
 }
 type ActionRun struct {
-	ID         int64  `json:"run_id"`
-	Workflow   string `json:"workflow"`
-	Ref        string `json:"ref"`
-	Status     string `json:"status"`     // queued|in_progress|completed
-	Conclusion string `json:"conclusion"` // success|failure|cancelled|...
-	URL        string `json:"html_url,omitempty"`
-	DurationS  int    `json:"duration_s,omitempty"`
-	TriggerRef string `json:"-"`
+	ID            int64  `json:"run_id"`
+	Workflow      string `json:"workflow"`
+	Ref           string `json:"ref"`
+	Status        string `json:"status"`     // queued|in_progress|completed
+	Conclusion    string `json:"conclusion"` // success|failure|cancelled|...
+	URL           string `json:"html_url,omitempty"`
+	DurationS     int    `json:"duration_s,omitempty"`
+	UpstreamRunID int64  `json:"upstream_run_id,omitempty"`
+	Attempt       int    `json:"attempt,omitempty"`
+	SyncState     string `json:"-"`
+	TriggerRef    string `json:"-"`
 }
 type NewPR struct {
 	Head  string `json:"head"`
@@ -567,7 +570,7 @@ func (s *Store) Runs(owner, name string) ([]ActionRun, error) {
 	if _, err := s.Repo2(owner, name); err != nil {
 		return nil, err
 	}
-	rows, err := s.DB.Query(`SELECT id,workflow,ref,status,conclusion,url,duration_s FROM action_runs WHERE owner=? AND name=? ORDER BY id`, owner, name)
+	rows, err := s.DB.Query(`SELECT id,workflow,ref,status,conclusion,url,duration_s,upstream_run_id,attempt,sync_state FROM action_runs WHERE owner=? AND name=? ORDER BY id`, owner, name)
 	if err != nil {
 		return nil, err
 	}
@@ -575,7 +578,7 @@ func (s *Store) Runs(owner, name string) ([]ActionRun, error) {
 	var out []ActionRun
 	for rows.Next() {
 		var r ActionRun
-		if err := rows.Scan(&r.ID, &r.Workflow, &r.Ref, &r.Status, &r.Conclusion, &r.URL, &r.DurationS); err != nil {
+		if err := rows.Scan(&r.ID, &r.Workflow, &r.Ref, &r.Status, &r.Conclusion, &r.URL, &r.DurationS, &r.UpstreamRunID, &r.Attempt, &r.SyncState); err != nil {
 			return nil, err
 		}
 		out = append(out, r)
