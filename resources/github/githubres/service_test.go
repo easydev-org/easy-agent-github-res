@@ -13,7 +13,29 @@ type testEnv struct {
 	fake   *Fake
 	server *arp.Server
 	roles  *arp.MemoryRoleStore
+	accts  *arp.MemoryAccountStore
 }
+
+// acctFor returns (and caches) a dedicated account holding the given resource
+// with the given role; the account id is deterministic ("acc_<rid>#<role>") so
+// tests can map a test "principal" to an account.
+func (e *testEnv) acctFor(rt, rid, role string) string {
+	aid := "acc_" + rid + "#" + role
+	if _, ok := e.accts.GetAccount(aid); !ok {
+		e.accts.PutAccount(aid)
+		if rt != "" && rid != "" && role != "" {
+			if err := e.accts.PutResource(aid, arp.ResourceBinding{ResourceType: rt, ResourceID: rid, Role: role}); err != nil {
+				panic(err)
+			}
+		}
+	}
+	return aid
+}
+
+// grantRole creates (or reuses) an account holding (rt, rid, role) and returns
+// it. Compatibility shim for tests written against the old per-resource role
+// store: a role set for a resource id maps to a separate account.
+func (e *testEnv) grantRole(rt, rid, role string) string { return e.acctFor(rt, rid, role) }
 
 func newEnv(t *testing.T) *testEnv {
 	t.Helper()
@@ -21,14 +43,22 @@ func newEnv(t *testing.T) *testEnv {
 	fake.Seed("acme", "demo", "main", "main", "release/*")
 	svc := New(Options{Backend: fake, RunPoll: 20 * time.Millisecond})
 	roles := arp.NewMemoryRoleStore()
-	srv := arp.NewLocalServer(svc.ARP(), arp.Options{RoleStore: roles}, nil)
-	return &testEnv{svc: svc, fake: fake, server: srv, roles: roles}
+	accts := arp.NewMemoryAccountStore()
+	srv := arp.NewLocalServer(svc.ARP(), arp.Options{RoleStore: roles, AccountStore: accts}, nil)
+	return &testEnv{svc: svc, fake: fake, server: srv, roles: roles, accts: accts}
 }
 
 func (e *testEnv) call(rt, rid, method string, args any) arp.ResultPayload {
 	raw, _ := json.Marshal(args)
 	callID := "call_" + rid + "_" + method + "_" + time.Now().Format("150405.000000000")
 	return e.server.Dispatch(arp.Caller{}, callID, rt, rid, method, raw, callID, 5000)
+}
+
+// callAs invokes as an account (role resolved from the account's resource list).
+func (e *testEnv) callAs(accountID, rt, rid, method string, args any) arp.ResultPayload {
+	raw, _ := json.Marshal(args)
+	callID := "call_" + accountID + "_" + rid + "_" + method + "_" + time.Now().Format("150405.000000000")
+	return e.server.DispatchAccount(arp.Caller{}, callID, accountID, rt, rid, method, raw, callID, 5000)
 }
 
 func mustOK(t *testing.T, rp arp.ResultPayload) map[string]any {
@@ -65,6 +95,9 @@ func TestRolesAndMethodPermissions(t *testing.T) {
 	e.roles.Set(RepoType, repo+"#dev", "developer")
 	e.roles.Set(RepoType, repo+"#maint", "maintainer")
 
+	// The role store is the legacy fallback (used only for invokes without an
+	// account id); these tests exercise it as a compatibility path. The account
+	// model itself is covered by TestAccountModelRolesAndSharing / Provisioning.
 	// watcher: read-only, watch allowed events
 	mustOK(t, e.call(RepoType, repo+"#watcher", "get_repo", map[string]any{}))
 	mustOK(t, e.call(RepoType, repo+"#watcher", "list_tags", map[string]any{}))
@@ -152,5 +185,74 @@ func TestActionRunPollsToCompletion(t *testing.T) {
 	}
 	if out["run_id"] == nil {
 		t.Fatal("run_id missing")
+	}
+}
+
+// Account model: roles come from the account's resource list, not the
+// deprecated resource_id → role map. An account holding a repo can also hold
+// its child branch/PR resources; a second account may hold the same repo with
+// a different role.
+func TestAccountModelRolesAndSharing(t *testing.T) {
+	e := newEnv(t)
+	repo := RepoType + "/acme/demo"
+	accMaint := "acc-maint"
+	accDev := "acc-dev"
+	e.accts.PutAccount(accMaint)
+	e.accts.PutAccount(accDev)
+	_ = e.accts.PutResource(accMaint, arp.ResourceBinding{ResourceType: RepoType, ResourceID: repo, Role: "maintainer"})
+	_ = e.accts.PutResource(accDev, arp.ResourceBinding{ResourceType: RepoType, ResourceID: repo, Role: "developer"})
+
+	// same resource, two accounts: maintainer can merge, developer cannot
+	mustOK(t, e.callAs(accDev, RepoType, repo, "create_branch", map[string]any{"name": "feat/a"}))
+	rp := e.callAs(accDev, RepoType, repo, "merge_pr", map[string]any{"number": 1})
+	mustForbidden(t, rp, "")
+	_ = e.callAs(accMaint, RepoType, repo, "create_tag", map[string]any{"name": "v2"})
+	// unknown account → forbidden
+	rp = e.callAs("acc-nope", RepoType, repo, "get_repo", map[string]any{})
+	mustForbidden(t, rp, "")
+	// account holding the repo but NOT the branch resource cannot push it
+	rp = e.callAs(accDev, BranchType, BranchType+"/acme/demo/feat/a", "push_commits", map[string]any{"message": "x"})
+	mustForbidden(t, rp, "")
+	// adding the branch resource to the developer's account allows pushing it
+	_ = e.accts.PutResource(accDev, arp.ResourceBinding{ResourceType: BranchType, ResourceID: BranchType + "/acme/demo/feat/a", Role: "developer"})
+	mustOK(t, e.callAs(accDev, BranchType, BranchType+"/acme/demo/feat/a", "push_commits", map[string]any{"message": "x"}))
+}
+
+// Provision: empty account_id creates one; a second provision with the same
+// account_id adds another resource; branch/PR provisioning validates ids.
+func TestAccountProvisioning(t *testing.T) {
+	e := newEnv(t)
+	repo := RepoType + "/acme/demo"
+	res := e.server.DispatchProvision(arp.ProvisionArgs{RequestID: "p1", ResourceType: RepoType, ResourceID: repo, Role: "developer"})
+	if !res.OK || res.AccountID == "" {
+		t.Fatalf("provision repo: %+v", res)
+	}
+	aid := res.AccountID
+	if rp := e.callAs(aid, RepoType, repo, "create_branch", map[string]any{"name": "feat/p"}); !rp.OK {
+		t.Fatalf("provisioned account should create branch: %+v", rp.Error)
+	}
+	// add a branch resource to the same account
+	res2 := e.server.DispatchProvision(arp.ProvisionArgs{RequestID: "p2", AccountID: aid, ResourceType: BranchType, ResourceID: BranchType + "/acme/demo/feat/p", Role: "developer"})
+	if !res2.OK || res2.AccountID != aid {
+		t.Fatalf("provision branch into same account: %+v", res2)
+	}
+	if rp := e.callAs(aid, BranchType, BranchType+"/acme/demo/feat/p", "push_commits", map[string]any{"message": "hi"}); !rp.OK {
+		t.Fatalf("push on added branch resource: %+v", rp.Error)
+	}
+	if got, ok := e.accts.GetAccount(aid); !ok || len(got.Resources) != 2 {
+		t.Fatalf("account resources: %+v", got)
+	}
+	// invalid repo id rejected by the handler (no resource recorded)
+	bad := e.server.DispatchProvision(arp.ProvisionArgs{RequestID: "p3", AccountID: aid, ResourceType: RepoType, ResourceID: "github.repo/bad", Role: "developer"})
+	if bad.OK || bad.Error == nil || bad.Error.Code != arp.ErrInvalidArgs {
+		t.Fatalf("bad repo id should be invalid_args: %+v", bad)
+	}
+	// deprovision removes the branch resource from the account only
+	e.server.DispatchDeprovision(arp.ProvisionArgs{AccountID: aid, ResourceType: BranchType, ResourceID: BranchType + "/acme/demo/feat/p"})
+	if rp := e.callAs(aid, BranchType, BranchType+"/acme/demo/feat/p", "push_commits", map[string]any{"message": "hi"}); rp.OK || rp.Error == nil || rp.Error.Code != arp.ErrForbidden {
+		t.Fatalf("removed branch resource should be forbidden: %+v", rp)
+	}
+	if rp := e.callAs(aid, RepoType, repo, "get_repo", map[string]any{}); !rp.OK {
+		t.Fatalf("repo resource should remain: %+v", rp.Error)
 	}
 }

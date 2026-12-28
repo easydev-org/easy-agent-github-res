@@ -62,7 +62,8 @@ func main() {
 		slog.Error("nats connect", "err", err)
 		os.Exit(1)
 	}
-	srv := arp.NewServer(svc.ARP(), arp.Options{NATSConn: nc})
+	accts := arp.NewMemoryAccountStore()
+	srv := arp.NewServer(svc.ARP(), arp.Options{NATSConn: nc, AccountStore: accts})
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	// Poller publishes events through the ARP server's event channel.

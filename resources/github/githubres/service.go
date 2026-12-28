@@ -188,8 +188,9 @@ func (s *Service) isProtected(owner, name, branch string) bool {
 }
 
 // notify publishes an event for the subscribed resource ids that asked for
-// this event type. Provider does not know agents: it only knows resource ids
-// and their subscriptions. Events carry resource_id; core routes to grant holders.
+// this event type. Provider does not know agents: it only knows resource ids,
+// their subscriptions, and (via the account store in the SDK) which accounts
+// hold each resource. Events carry account_id(s); core maps account → agent.
 func (s *Service) notify(ctx context.Context, rt, rid, evType string, payload any) {
 	if s.poller == nil || s.poller.notify == nil {
 		return
@@ -981,8 +982,16 @@ func (s *Service) registerMethods() {
 			return map[string]any{"events": cur}, nil
 		})
 
-	// provisioning: approve → provider remembers resource_id → role (no agent identity)
+	// provisioning (account model): core sends account_id + (resource_type,
+	// resource_id, role, scope, ttl). The SDK records the resource on the
+	// account's resource list (creating the account if account_id is empty);
+	// handlers validate the resource id and return details. The provider never
+	// sees agent ids.
 	arp.Provision(svc, RepoType, func(ctx *arp.Ctx, a arp.ProvisionArgs) (arp.ProvisionResult, *arp.Error) {
+		if a.ResourceID == "" {
+			// account registration only (no resource yet): just ensure the account
+			return arp.ProvisionResult{OK: true, AccountID: a.AccountID}, nil
+		}
 		owner, name, _, err := ParseRepoID(a.ResourceID)
 		if err != nil {
 			return arp.ProvisionResult{}, arp.NewError(arp.ErrInvalidArgs, err.Error(), nil)
@@ -992,21 +1001,26 @@ func (s *Service) registerMethods() {
 		}
 		// make sure the repo state is known locally
 		s.states(owner, name)
-		return arp.ProvisionResult{OK: true, ResourceID: a.ResourceID,
+		return arp.ProvisionResult{OK: true, AccountID: a.AccountID, ResourceID: a.ResourceID,
 			Details: map[string]any{"repo": owner + "/" + name, "role": a.Role}}, nil
 	})
 	arp.Provision(svc, BranchType, func(ctx *arp.Ctx, a arp.ProvisionArgs) (arp.ProvisionResult, *arp.Error) {
-		// core grants a branch resource to the creator; nothing to register besides role
-		if _, _, _, err := parseBranchID(a.ResourceID); err != nil {
-			return arp.ProvisionResult{}, arp.NewError(arp.ErrInvalidArgs, err.Error(), nil)
+		// core adds a branch resource to the creator's account; nothing to
+		// register besides the account resource entry done by the SDK.
+		if a.ResourceID != "" {
+			if _, _, _, err := parseBranchID(a.ResourceID); err != nil {
+				return arp.ProvisionResult{}, arp.NewError(arp.ErrInvalidArgs, err.Error(), nil)
+			}
 		}
-		return arp.ProvisionResult{OK: true, ResourceID: a.ResourceID, Details: map[string]any{"role": a.Role}}, nil
+		return arp.ProvisionResult{OK: true, AccountID: a.AccountID, ResourceID: a.ResourceID, Details: map[string]any{"role": a.Role}}, nil
 	})
 	arp.Provision(svc, PRType, func(ctx *arp.Ctx, a arp.ProvisionArgs) (arp.ProvisionResult, *arp.Error) {
-		if _, _, _, err := parsePRID(a.ResourceID); err != nil {
-			return arp.ProvisionResult{}, arp.NewError(arp.ErrInvalidArgs, err.Error(), nil)
+		if a.ResourceID != "" {
+			if _, _, _, err := parsePRID(a.ResourceID); err != nil {
+				return arp.ProvisionResult{}, arp.NewError(arp.ErrInvalidArgs, err.Error(), nil)
+			}
 		}
-		return arp.ProvisionResult{OK: true, ResourceID: a.ResourceID, Details: map[string]any{"role": a.Role}}, nil
+		return arp.ProvisionResult{OK: true, AccountID: a.AccountID, ResourceID: a.ResourceID, Details: map[string]any{"role": a.Role}}, nil
 	})
 }
 
