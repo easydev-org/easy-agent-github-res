@@ -173,7 +173,7 @@ func (d *EventDispatcher) Drain(ctx context.Context) {
 							mp := map[string]any{"mentioned": aud.Author, "actor": aud.Actor, "number": aud.Number,
 								"source_event_type": evType}
 							if pm, ok := payload.(map[string]any); ok {
-								for _, k := range []string{"repo", "owner", "rname", "body", "title"} {
+								for _, k := range []string{"repo", "owner", "rname", "body", "title", "state", "review_state"} {
 									if v, ok := pm[k]; ok {
 										mp[k] = v
 									}
