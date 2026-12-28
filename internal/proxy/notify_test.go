@@ -120,13 +120,13 @@ func TestUnprotectedDefaultBranchEmitsBranchPushed(t *testing.T) {
 	for _, ev := range evs {
 		got[ev]++
 	}
-	// Only maintainer gets raw branch_pushed; developer/watcher do not.
-	if got["branch_pushed@github.repo/acme/plain#maintainer"] != 1 {
-		t.Fatalf("want one branch_pushed for #maintainer, got %v", evs)
+	// Branch events go to the branch resource (owner), not to repo role resources.
+	if got["branch_pushed@github.branch/acme/plain/main"] != 1 {
+		t.Fatalf("want one branch_pushed on branch resource, got %v", evs)
 	}
-	for _, role := range []string{"watcher", "developer"} {
+	for _, role := range []string{"watcher", "developer", "maintainer"} {
 		if got["branch_pushed@github.repo/acme/plain#"+role] != 0 {
-			t.Fatalf("%s must not receive branch_pushed: %v", role, evs)
+			t.Fatalf("%s must not receive raw branch_pushed: %v", role, evs)
 		}
 	}
 	for _, role := range []string{"watcher", "developer", "maintainer"} {
@@ -297,29 +297,19 @@ func TestEventDispatcherResumesCursor(t *testing.T) {
 	}
 }
 
-// TestRoleNotificationSets asserts the fixed per-role event sets.
+// TestRoleNotificationSets asserts the fixed per-role event sets are independent
+// (maintainer's superset is in permissions, not in notifications).
 func TestRoleNotificationSets(t *testing.T) {
 	w := RoleEventSet("watcher")
 	d := RoleEventSet("developer")
 	m := RoleEventSet("maintainer")
-	// cumulative
-	for k := range w {
-		if !d[k] || !m[k] {
-			t.Fatalf("watcher event %s missing from developer/maintainer", k)
-		}
-	}
-	for k := range d {
-		if !m[k] {
-			t.Fatalf("developer event %s missing from maintainer", k)
-		}
-	}
-	// content
 	for _, k := range []string{"protected_branch_updated", "tag_created", "tag_pushed", "branch_protection_changed"} {
-		if !w[k] {
-			t.Fatalf("watcher missing %s", k)
+		if !w[k] || !d[k] || !m[k] {
+			t.Fatalf("baseline event %s must be in all three roles", k)
 		}
 	}
-	for _, k := range []string{"pr_commented", "issue_commented", "action_run_completed", "user_mentioned"} {
+	// developer: PR/issue/repo metadata, but no admin actions, no raw branch events
+	for _, k := range []string{"pr_commented", "issue_commented", "repo_renamed", "user_mentioned"} {
 		if w[k] {
 			t.Fatalf("watcher must not have %s", k)
 		}
@@ -327,20 +317,21 @@ func TestRoleNotificationSets(t *testing.T) {
 			t.Fatalf("developer missing %s", k)
 		}
 	}
-	for _, k := range []string{"release_published", "repo_deleted", "label_created"} {
-		if d[k] {
-			t.Fatalf("developer must not have %s", k)
+	for _, k := range []string{"branch_created", "branch_pushed", "branch_deleted", "tag_deleted",
+		"release_published", "label_created", "repo_deleted", "hook_rejected", "action_run_completed"} {
+		if w[k] || d[k] {
+			t.Fatalf("watcher/developer must not have %s", k)
 		}
+	}
+	// maintainer: independent set, does NOT include raw branch/action events
+	for _, k := range []string{"tag_deleted", "release_published", "repo_deleted", "label_created", "hook_rejected", "pr_commented", "issue_commented"} {
 		if !m[k] {
 			t.Fatalf("maintainer missing %s", k)
 		}
 	}
-	for _, k := range []string{"branch_created", "branch_pushed", "branch_deleted", "tag_deleted"} {
-		if w[k] || d[k] {
-			t.Fatalf("watcher/developer must not have %s", k)
-		}
-		if !m[k] {
-			t.Fatalf("maintainer missing %s", k)
+	for _, k := range []string{"branch_created", "branch_pushed", "branch_deleted", "action_run_completed", "action_run_queued"} {
+		if m[k] {
+			t.Fatalf("maintainer must not have %s (object-routed)", k)
 		}
 	}
 	// subaccount authors/actors are enriched in events and user_mentioned fired for others' interactions
@@ -354,5 +345,28 @@ func TestRoleNotificationSets(t *testing.T) {
 	self := ExtractAudience(map[string]any{"author": "bob", "actor": "bob", "number": 1})
 	if self.Mention() {
 		t.Fatal("self interaction should not mention")
+	}
+}
+
+// TestActionRunRouting: action runs route by object (PR / branch / protected).
+func TestActionRunRouting(t *testing.T) {
+	e := newTestEnv(t)
+	e.st.Seed("acme", "demo", "main", "main")
+	// Protection lookup is normally installed by NewEventDispatcher.
+	_ = NewEventDispatcher(e.st, nil, 0, nil)
+	prTargets := EventTargets("github.repo", "github.repo/acme/demo", "action_run_completed",
+		map[string]any{"run_id": 1, "ref": "feat/x", "pr_number": 3})
+	if len(prTargets) != 1 || prTargets[0].RT != "github.pr" || prTargets[0].RID != "github.pr/acme/demo/3" {
+		t.Fatalf("PR action target = %+v", prTargets)
+	}
+	brTargets := EventTargets("github.repo", "github.repo/acme/demo", "action_run_completed",
+		map[string]any{"run_id": 1, "ref": "feat/x"})
+	if len(brTargets) != 1 || brTargets[0].RT != "github.branch" || brTargets[0].RID != "github.branch/acme/demo/feat/x" {
+		t.Fatalf("branch action target = %+v", brTargets)
+	}
+	protTargets := EventTargets("github.repo", "github.repo/acme/demo", "action_run_completed",
+		map[string]any{"run_id": 1, "ref": "main"})
+	if len(protTargets) != 1 || protTargets[0].RID != "github.repo/acme/demo#maintainer" {
+		t.Fatalf("protected branch action target = %+v", protTargets)
 	}
 }

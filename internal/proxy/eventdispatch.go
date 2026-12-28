@@ -54,6 +54,28 @@ func NewEventDispatcher(st *Store, notify NotifyFunc, every time.Duration, log *
 		log = slog.Default()
 	}
 	d := &EventDispatcher{st: st, notify: notify, every: every, log: log, wake: make(chan struct{}, 1)}
+	if st != nil {
+		isProtectedRef = func(owner, name, ref string) bool {
+			ps, err := st.Protected(owner, name)
+			if err != nil {
+				return false
+			}
+			for _, p := range ps {
+				if p.Branch == ref || (strings.HasSuffix(p.Branch, "*") && strings.HasPrefix(ref, strings.TrimSuffix(p.Branch, "*"))) {
+					return true
+				}
+			}
+			// tags are release refs for routing purposes
+			if _, err := st.DB.Exec(`SELECT 1`); err == nil {
+				var isTag int
+				_ = st.DB.QueryRow(`SELECT COUNT(*) FROM events WHERE event_type='tag_created' AND payload_json LIKE ?`, `%"tag":"`+ref+`"%`).Scan(&isTag)
+				if isTag > 0 {
+					return true
+				}
+			}
+			return false
+		}
+	}
 	// Resume from the persisted cursor so a restart does not replay old events.
 	var cur string
 	_ = st.DB.QueryRow(`SELECT cursor FROM sync_cursors WHERE key='arp-events'`).Scan(&cur)
@@ -197,47 +219,66 @@ func (d *EventDispatcher) Drain(ctx context.Context) {
 // set contains the event (payload is the same; resource_id identifies the
 // role). There is no watch_add / watch_remove.
 //
-// Sets are cumulative: maintainer ⊃ developer ⊃ watcher.
+// The three role sets are independent: maintainer's superset is in *permissions*,
+// not in notification events. Each role only gets the events it is responsible
+// for (plus its own object-resource grants for branch/PR/issue/action objects).
+//
+// Object-resource events (not repo role sets):
+//   - github.branch/<o>/<r>/<branch>: branch_created/pushed/deleted, action runs
+//     on non-protected branches (delivered to the branch grant holder/creator)
+//   - github.pr/<o>/<r>/<n>: PR events and action runs for that PR
+//   - github.issue/<o>/<r>/<n>: issue events
+//   - user_mentioned: only on the PR/issue object resource, for the author
+//   - action runs on protected branches/tags: maintainer (repo-level release ops)
 
-// RoleEventSet returns the fixed events a role receives.
+// RoleEventSet returns the fixed events delivered to a role resource.
 func RoleEventSet(role string) map[string]bool {
-	watcher := map[string]bool{
-		"protected_branch_updated": true, "tag_created": true, "tag_pushed": true,
-		"branch_protection_changed": true,
-	}
-	developer := map[string]bool{}
-	for k := range watcher {
-		developer[k] = true
-	}
-	// Developer only cares about work objects (PR / issue / action runs) and
-	// repo metadata; raw branch pushes and tag deletions are maintainer-only
-	// noise (branch changes surface through PRs).
-	for _, k := range []string{
-		"pr_opened", "pr_updated", "pr_commented", "pr_review_submitted", "pr_merged", "pr_closed", "pr_reopened", "pr_checks_updated",
-		"action_run_queued", "action_run_in_progress", "action_run_completed", "action_run_discovered",
-		"issue_opened", "issue_updated", "issue_commented", "issue_closed", "issue_reopened", "issue_deleted",
-		"repo_updated", "repo_renamed", "mirror_created", "upstream_pushed", "user_mentioned",
-	} {
-		developer[k] = true
-	}
-	maintainer := map[string]bool{}
-	for k := range developer {
-		maintainer[k] = true
-	}
-	for _, k := range []string{
-		"branch_created", "branch_pushed", "branch_deleted", "tag_deleted",
-		"release_published", "release_deleted", "label_created", "label_updated", "label_deleted",
-		"repo_created", "repo_deleted", "hook_rejected",
-	} {
-		maintainer[k] = true
-	}
 	switch role {
 	case "watcher":
-		return watcher
+		// Read-only observer: only externally visible release / protection signals.
+		return map[string]bool{
+			"protected_branch_updated":  true,
+			"tag_created":               true,
+			"tag_pushed":                true,
+			"branch_protection_changed": true,
+		}
 	case "developer":
-		return developer
+		// Collaborator: protected/tag baselines + PR/issue collaboration + repo
+		// metadata that affects clone/remote/sync. No branch pushes, no admin
+		// actions, no release/label/repo lifecycle.
+		return map[string]bool{
+			"protected_branch_updated":  true,
+			"tag_created":               true,
+			"tag_pushed":                true,
+			"branch_protection_changed": true,
+			"pr_opened":                 true, "pr_updated": true, "pr_commented": true, "pr_review_submitted": true,
+			"pr_merged": true, "pr_closed": true, "pr_reopened": true, "pr_checks_updated": true,
+			"issue_opened": true, "issue_updated": true, "issue_commented": true,
+			"issue_closed": true, "issue_reopened": true, "issue_deleted": true,
+			"repo_updated": true, "repo_renamed": true, "mirror_created": true, "upstream_pushed": true,
+			"user_mentioned": true,
+		}
 	case "maintainer":
-		return maintainer
+		// Repository operator: PR review/merge + issue management + release/label/
+		// repo lifecycle/security + protected/tag baselines + repo metadata.
+		// Does NOT receive raw branch_* pushes or developer-branch action runs
+		// (those belong to the branch/PR object resources).
+		return map[string]bool{
+			"protected_branch_updated":  true,
+			"tag_created":               true,
+			"tag_pushed":                true,
+			"branch_protection_changed": true,
+			"tag_deleted":               true,
+			"release_published":         true, "release_deleted": true,
+			"label_created": true, "label_updated": true, "label_deleted": true,
+			"repo_created": true, "repo_deleted": true, "hook_rejected": true,
+			"repo_updated": true, "repo_renamed": true, "mirror_created": true, "upstream_pushed": true,
+			"pr_opened": true, "pr_updated": true, "pr_commented": true, "pr_review_submitted": true,
+			"pr_merged": true, "pr_closed": true, "pr_reopened": true, "pr_checks_updated": true,
+			"issue_opened": true, "issue_updated": true, "issue_commented": true,
+			"issue_closed": true, "issue_reopened": true, "issue_deleted": true,
+			"user_mentioned": true,
+		}
 	}
 	return map[string]bool{}
 }
@@ -290,6 +331,22 @@ func EventTargets(rt, rid, evType string, payload any) []EventTarget {
 			return nil
 		}
 	}
+	// Branch lifecycle events belong to the branch resource itself (granted to
+	// the branch creator/owner), never fanned out to repo role resources.
+	// Maintainer does not get every developer branch push; protected branch
+	// updates are separate repo-wide events.
+	if strings.HasPrefix(evType, "branch_") {
+		if child, ok := branchResourceID(repoRID, rid, payload); ok {
+			return []EventTarget{child}
+		}
+		return nil
+	}
+	// Action runs are object-scoped: a PR run goes to the PR resource, a
+	// non-protected branch run to that branch resource, and only protected
+	// branch / tag runs go to the maintainer role resource.
+	if strings.HasPrefix(evType, "action_run_") {
+		return actionRunTargets(repoRID, payload)
+	}
 	for _, r := range RolesForEvent(evType) {
 		out = append(out, EventTarget{"github.repo", RoleResourceID(repoRID, r)})
 	}
@@ -331,6 +388,79 @@ func objectResourceID(repoRID, evType string, payload any) (EventTarget, bool) {
 		return EventTarget{"github.issue", "github.issue/" + owner + "/" + name + "/" + strconv.Itoa(num)}, true
 	}
 	return EventTarget{}, false
+}
+
+// actionRunTargets routes an action_run_* event by ref/PR/protection.
+func actionRunTargets(repoRID string, payload any) []EventTarget {
+	rest := strings.TrimPrefix(repoRID, "github.repo/")
+	parts := strings.SplitN(rest, "/", 2)
+	if len(parts) != 2 {
+		return nil
+	}
+	owner, name := parts[0], parts[1]
+	m, _ := payload.(map[string]any)
+	if m == nil {
+		return []EventTarget{{"github.repo", RoleResourceID(repoRID, "maintainer")}}
+	}
+	if n := payloadInt(m["pr_number"]); n > 0 {
+		return []EventTarget{{"github.pr", "github.pr/" + owner + "/" + name + "/" + strconv.Itoa(n)}}
+	}
+	ref, _ := m["ref"].(string)
+	ref = strings.TrimPrefix(ref, "refs/heads/")
+	ref = strings.TrimPrefix(ref, "refs/tags/")
+	if ref == "" {
+		return []EventTarget{{"github.repo", RoleResourceID(repoRID, "maintainer")}}
+	}
+	if isProtectedRef(owner, name, ref) {
+		return []EventTarget{{"github.repo", RoleResourceID(repoRID, "maintainer")}}
+	}
+	return []EventTarget{{"github.branch", "github.branch/" + owner + "/" + name + "/" + ref}}
+}
+
+// isProtectedRef reports whether ref is a protected branch or tag for the repo.
+// It is set by the dispatcher (backed by Store.Protected) so eventdispatch.go
+// stays free of store internals.
+var isProtectedRef = func(owner, name, ref string) bool { return false }
+
+func payloadInt(v any) int {
+	switch x := v.(type) {
+	case int:
+		return x
+	case int64:
+		return int(x)
+	case float64:
+		return int(x)
+	}
+	return 0
+}
+
+// branchResourceID maps a branch_* event to github.branch/<o>/<r>/<branch>.
+func branchResourceID(repoRID, rid string, payload any) (EventTarget, bool) {
+	rest := strings.TrimPrefix(repoRID, "github.repo/")
+	parts := strings.SplitN(rest, "/", 2)
+	if len(parts) != 2 {
+		return EventTarget{}, false
+	}
+	owner, name := parts[0], parts[1]
+	branch := ""
+	if strings.HasPrefix(rid, "github.branch/") {
+		// rid already carries the branch: github.branch/<o>/<r>/<branch>
+		restB := strings.TrimPrefix(rid, "github.branch/"+owner+"/"+name+"/")
+		if restB != rid && restB != "" {
+			branch = restB
+		}
+	}
+	if branch == "" {
+		if m, ok := payload.(map[string]any); ok {
+			if v, ok := m["branch"].(string); ok {
+				branch = v
+			}
+		}
+	}
+	if branch == "" {
+		return EventTarget{}, false
+	}
+	return EventTarget{"github.branch", "github.branch/" + owner + "/" + name + "/" + branch}, true
 }
 
 func repoResourceOf(rt, rid string) string {
