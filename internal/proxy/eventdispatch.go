@@ -238,18 +238,18 @@ func RoleEventSet(role string) map[string]bool {
 		// Read-only observer: only cares about the latest release (tags).
 		return map[string]bool{
 			"tag_created": true,
-			"tag_pushed":  true,
 		}
 	case "developer":
-		// Collaborator: only work objects (PR / issue). Protected-branch/tag
-		// changes are discovered when opening/updating a PR; repo admin metadata
-		// is maintainer business. user_mentioned is delivered on the PR/issue
-		// object resource only, never via the repo role resource.
+		// Collaborator: releases (tag_created) plus interactions on existing
+		// work objects (comments/reviews/state changes). New PR/issue creation
+		// and metadata edits are not broadcast repo-wide; the author gets
+		// user_mentioned on the object resource when someone interacts.
 		return map[string]bool{
-			"pr_opened": true, "pr_updated": true, "pr_commented": true, "pr_review_submitted": true,
+			"tag_created":  true,
+			"pr_commented": true, "pr_review_submitted": true,
 			"pr_merged": true, "pr_closed": true, "pr_reopened": true, "pr_checks_updated": true,
-			"issue_opened": true, "issue_updated": true, "issue_commented": true,
-			"issue_closed": true, "issue_reopened": true, "issue_deleted": true,
+			"issue_commented": true,
+			"issue_closed":    true, "issue_reopened": true, "issue_deleted": true,
 		}
 	case "maintainer":
 		// Repository operator: PR review/merge + issue management + release/label/
@@ -259,7 +259,6 @@ func RoleEventSet(role string) map[string]bool {
 		return map[string]bool{
 			"protected_branch_updated":  true,
 			"tag_created":               true,
-			"tag_pushed":                true,
 			"branch_protection_changed": true,
 			"tag_deleted":               true,
 			"release_published":         true, "release_deleted": true,

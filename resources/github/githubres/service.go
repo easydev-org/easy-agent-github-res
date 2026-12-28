@@ -85,7 +85,7 @@ func New(opt Options) *Service {
 	svc.Roles(RepoType, map[string]arp.Role{
 		"maintainer": {Level: 30, Description: "listen to all events; merge PRs, create/delete tags, run actions, delete branches; cannot push protected branches and cannot modify other owners' branches"},
 		"developer":  {Level: 20, Description: "covers watcher; create/own non-protected branches, open/comment/manage own PRs, run actions, watch own objects + protected branch/tag events; cannot tag, push protected branches, merge"},
-		"watcher":    {Level: 10, Description: "read-only; only observes releases (tag_created/tag_pushed)"},
+		"watcher":    {Level: 10, Description: "read-only; only observes releases (tag_created)"},
 	})
 	svc.Resource(arp.ResourceType{Type: BranchType, Stateful: true, ParentType: RepoType,
 		Description: "A branch resource (github.branch/<owner>/<repo>/<branch>). Granted to its creator; only the grant holder pushes it."})
@@ -389,16 +389,17 @@ type WatchRemoveArgs struct {
 
 var allowedEvents = map[string]map[string]bool{
 	"watcher": {
-		"tag_created": true, "tag_pushed": true,
+		"tag_created": true,
 	},
 	"developer": {
-		"pr_opened": true, "pr_updated": true, "pr_commented": true, "pr_review_submitted": true,
+		"tag_created":  true,
+		"pr_commented": true, "pr_review_submitted": true,
 		"pr_merged": true, "pr_closed": true, "pr_reopened": true, "pr_checks_updated": true,
-		"issue_opened": true, "issue_updated": true, "issue_commented": true,
-		"issue_closed": true, "issue_reopened": true, "issue_deleted": true,
+		"issue_commented": true,
+		"issue_closed":    true, "issue_reopened": true, "issue_deleted": true,
 	},
 	"maintainer": {
-		"protected_branch_updated": true, "tag_created": true, "tag_pushed": true, "branch_protection_changed": true,
+		"protected_branch_updated": true, "tag_created": true, "branch_protection_changed": true,
 		"tag_deleted":       true,
 		"release_published": true, "release_deleted": true,
 		"label_created": true, "label_updated": true, "label_deleted": true,

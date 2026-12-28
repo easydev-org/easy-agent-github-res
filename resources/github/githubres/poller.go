@@ -118,18 +118,9 @@ func (p *Poller) emit(ctx context.Context, rt, rid, evType string, payload any) 
 				}) {
 					return
 				}
-				// tag_created vs tag_pushed: a tag push hook already emitted event
-				if evType == "tag_created" {
-					if pm, ok := payload.(map[string]any); ok {
-						tag, _ := pm["tag"].(string)
-						if ded.RecentEventExists(rid, "tag_pushed", 30*time.Second, func(m map[string]any) bool {
-							t, _ := m["tag"].(string)
-							return t == tag
-						}) {
-							return
-						}
-					}
-				}
+				// tag_created is emitted by every write path (REST/GraphQL/git
+				// hook), so the generic dedup above already suppresses poller
+				// duplicates for the same tag.
 			}
 			es.EmitEvent(rt, rid, evType, payload)
 			return

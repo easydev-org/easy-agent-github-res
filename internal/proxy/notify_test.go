@@ -74,15 +74,12 @@ func TestWatcherNotifications(t *testing.T) {
 			t.Fatalf("%s must not receive protected_branch_updated: %v", role, evs)
 		}
 	}
-	// Tags go to watcher (release observer) and maintainer (operator); developer
-	// discovers tags through PRs.
-	for _, role := range []string{"watcher", "maintainer"} {
+	// Tags go to watcher (release observer), developer (needs releases) and
+	// maintainer (operator).
+	for _, role := range []string{"watcher", "developer", "maintainer"} {
 		if got["tag_created@github.repo/acme/demo#"+role] != 1 {
 			t.Fatalf("want one tag_created for #%s, got %v", role, evs)
 		}
-	}
-	if got["tag_created@github.repo/acme/demo#developer"] != 0 {
-		t.Fatalf("developer must not receive tag_created: %v", evs)
 	}
 	// notify_events lists the fixed role set; watch_* methods no longer exist.
 	roles := arp.NewMemoryRoleStore()
@@ -99,7 +96,7 @@ func TestWatcherNotifications(t *testing.T) {
 	for _, e := range evlist {
 		set[e.(string)] = true
 	}
-	if !set["tag_created"] || !set["tag_pushed"] || set["protected_branch_updated"] || set["pr_opened"] || set["branch_pushed"] {
+	if !set["tag_created"] || set["tag_pushed"] || set["protected_branch_updated"] || set["pr_opened"] || set["branch_pushed"] {
 		t.Fatalf("watcher fixed event set wrong: %v", evlist)
 	}
 	rp = srv.Dispatch(arp.Caller{}, "c3", "github.repo", "github.repo/acme/demo#watcher", "watch_add", []byte(`{"events":["pr_opened"]}`), "c3", 5000)
@@ -242,14 +239,25 @@ func TestUnifiedEventsNoDuplicatesAndCoverage(t *testing.T) {
 	for _, ev := range delivered() {
 		counts[ev]++
 	}
-	// developer + maintainer receive each interaction event for this repo (once each).
+	// maintainer gets all PR/issue lifecycle events; developer only gets
+	// interaction events (no *_opened / *_updated broadcasts).
 	for _, evType := range []string{"issue_opened", "issue_commented", "issue_closed", "issue_reopened",
 		"pr_opened", "pr_commented", "pr_review_submitted", "pr_merged"} {
-		for _, role := range []string{"developer", "maintainer"} {
-			key := evType + "@github.repo/acme/demo#" + role
-			if counts[key] != 1 {
-				t.Errorf("event %s count = %d, want 1 (all=%v)", key, counts[key], counts)
-			}
+		key := evType + "@github.repo/acme/demo#maintainer"
+		if counts[key] != 1 {
+			t.Errorf("event %s count = %d, want 1 (all=%v)", key, counts[key], counts)
+		}
+	}
+	for _, evType := range []string{"issue_opened", "issue_updated", "pr_opened", "pr_updated"} {
+		if counts[evType+"@github.repo/acme/demo#developer"] != 0 {
+			t.Errorf("developer must not get %s: %v", evType, counts)
+		}
+	}
+	for _, evType := range []string{"issue_commented", "issue_closed", "issue_reopened",
+		"pr_commented", "pr_review_submitted", "pr_merged"} {
+		key := evType + "@github.repo/acme/demo#developer"
+		if counts[key] != 1 {
+			t.Errorf("event %s count = %d, want 1 (all=%v)", key, counts[key], counts)
 		}
 	}
 	// release_published goes to maintainer only in the fixed role model.
@@ -275,15 +283,15 @@ func TestEventDispatcherResumesCursor(t *testing.T) {
 	e := newTestEnv(t)
 	st := e.st
 	st.emitEvent("github.repo", "github.repo/acme/r", "repo_created", map[string]any{"actor": "a"})
-	st.emitEvent("github.repo", "github.repo/acme/r", "tag_pushed", map[string]any{"tag": "v1"})
+	st.emitEvent("github.repo", "github.repo/acme/r", "tag_created", map[string]any{"tag": "v1"})
 	var got []string
 	d := NewEventDispatcher(st, func(_ context.Context, rt, rid, ev string, _ any) error {
 		got = append(got, ev)
 		return nil
 	}, 20*time.Millisecond, nil)
 	d.Drain(context.Background())
-	// repo_created -> maintainer only; tag_pushed -> watcher + maintainer => 3 deliveries.
-	if len(got) != 3 {
+	// repo_created -> maintainer only; tag_created -> watcher + developer + maintainer => 4 deliveries.
+	if len(got) != 4 {
 		t.Fatalf("first drain got %v", got)
 	}
 	// new dispatcher (simulating restart) reads cursor and ignores old events
@@ -296,13 +304,13 @@ func TestEventDispatcherResumesCursor(t *testing.T) {
 	if len(got) != 0 {
 		t.Fatalf("restart replayed events: %v", got)
 	}
-	st.emitEvent("github.repo", "github.repo/acme/r", "tag_pushed", map[string]any{"tag": "v2"})
+	st.emitEvent("github.repo", "github.repo/acme/r", "tag_created", map[string]any{"tag": "v2"})
 	d2.Drain(context.Background())
-	if len(got) != 2 {
+	if len(got) != 3 {
 		t.Fatalf("after new event got %v", got)
 	}
 	for _, ev := range got {
-		if ev != "tag_pushed" {
+		if ev != "tag_created" {
 			t.Fatalf("unexpected event %v", got)
 		}
 	}
@@ -315,19 +323,20 @@ func TestRoleNotificationSets(t *testing.T) {
 	d := RoleEventSet("developer")
 	m := RoleEventSet("maintainer")
 	// watcher: tags only (latest release signal)
-	for _, k := range []string{"tag_created", "tag_pushed"} {
-		if !w[k] {
-			t.Fatalf("watcher missing %s", k)
-		}
+	if !w["tag_created"] {
+		t.Fatal("watcher missing tag_created")
 	}
 	for _, k := range []string{"protected_branch_updated", "branch_protection_changed", "pr_opened"} {
 		if w[k] {
 			t.Fatalf("watcher must not have %s", k)
 		}
 	}
-	// developer: only PR/issue events; no protected/tag baselines (discovered via PR),
-	// no repo metadata, no admin actions, no raw branch events.
-	for _, k := range []string{"pr_commented", "issue_commented", "pr_opened"} {
+	// developer: tag_created + interaction events; no *_opened/*_updated, no
+	// protected-branch/tag_pushed baselines, no repo metadata/admin/branch events.
+	if !d["tag_created"] {
+		t.Fatal("developer must get tag_created")
+	}
+	for _, k := range []string{"pr_commented", "issue_commented"} {
 		if w[k] {
 			t.Fatalf("watcher must not have %s", k)
 		}
@@ -335,7 +344,8 @@ func TestRoleNotificationSets(t *testing.T) {
 			t.Fatalf("developer missing %s", k)
 		}
 	}
-	for _, k := range []string{"protected_branch_updated", "tag_created", "tag_pushed", "branch_protection_changed",
+	for _, k := range []string{"protected_branch_updated", "tag_pushed", "branch_protection_changed",
+		"pr_opened", "pr_updated", "issue_opened", "issue_updated",
 		"repo_renamed", "mirror_created", "upstream_pushed", "user_mentioned",
 		"branch_created", "branch_pushed", "branch_deleted", "tag_deleted",
 		"release_published", "label_created", "repo_deleted", "hook_rejected", "action_run_completed"} {
@@ -343,10 +353,13 @@ func TestRoleNotificationSets(t *testing.T) {
 			t.Fatalf("developer must not have %s", k)
 		}
 	}
-	for _, k := range []string{"protected_branch_updated", "tag_created", "tag_pushed", "branch_protection_changed"} {
+	for _, k := range []string{"protected_branch_updated", "tag_created", "branch_protection_changed"} {
 		if !m[k] {
 			t.Fatalf("maintainer missing %s", k)
 		}
+	}
+	if m["tag_pushed"] {
+		t.Fatal("tag_pushed should be unified into tag_created")
 	}
 	// maintainer: independent set, does NOT include raw branch/action events
 	for _, k := range []string{"tag_deleted", "release_published", "repo_deleted", "label_created", "hook_rejected", "pr_commented", "issue_commented"} {

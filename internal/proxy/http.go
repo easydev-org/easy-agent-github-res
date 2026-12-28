@@ -1821,8 +1821,8 @@ func (s *Server) admin(w http.ResponseWriter, r *http.Request) {
 				writeJSON(w, 200, map[string]any{"ok": false, "reason": "maintainer role required to write tags"})
 				return
 			}
-			s.st.emitEvent("github.repo", "github.repo/"+b.Owner+"/"+b.Name, "tag_pushed",
-				map[string]any{"tag": strings.TrimPrefix(b.Ref, "refs/tags/"), "after_sha": b.NewSHA, "actor": b.Login})
+			s.st.emitEvent("github.repo", "github.repo/"+b.Owner+"/"+b.Name, "tag_created",
+				map[string]any{"tag": strings.TrimPrefix(b.Ref, "refs/tags/"), "sha": b.NewSHA, "actor": b.Login})
 			writeJSON(w, 200, map[string]any{"ok": true})
 			return
 		}
@@ -1879,8 +1879,9 @@ func (s *Server) admin(w http.ResponseWriter, r *http.Request) {
 				_, _ = s.st.DB.Exec(`DELETE FROM branches_owner WHERE owner=? AND name=? AND branch=?`, b.Owner, b.Name, br)
 			}
 		} else if strings.HasPrefix(b.Ref, "refs/tags/") {
-			ev = "tag_pushed"
+			ev = "tag_created"
 			payload["tag"] = strings.TrimPrefix(b.Ref, "refs/tags/")
+			payload["sha"] = b.NewSHA
 		}
 		s.st.emitEvent("github.repo", "github.repo/"+b.Owner+"/"+b.Name, ev, payload)
 		var upstream string
