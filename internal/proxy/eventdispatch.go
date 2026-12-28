@@ -133,42 +133,38 @@ func (d *EventDispatcher) Drain(ctx context.Context) {
 			payload := ev["payload"]
 			if d.notify != nil {
 				targets := EventTargets(rt, rid, evType, payload)
-				if len(targets) == 0 {
-					// Not part of any role's notification set: audit-only event.
-					targets = nil
-				}
 				failed := false
-				for _, trid := range targets {
-					if err := d.notify(ctx, "github.repo", trid, evType, payload); err != nil {
-						d.log.Warn("arp event dispatch failed", "seq", seq, "type", evType, "target", trid, "err", err)
+				for _, t := range targets {
+					if err := d.notify(ctx, t.RT, t.RID, evType, payload); err != nil {
+						d.log.Warn("arp event dispatch failed", "seq", seq, "type", evType, "target", t.RID, "err", err)
 						failed = true
 						break
 					}
 				}
-				// Author-directed mention: when another subaccount interacts with
-				// a PR/issue (comment/review/state change), emit a "user_mentioned"
-				// event whose payload identifies the author ("mentioned" = author).
+				// Directed "someone interacted with my PR/issue" event: published
+				// only on the PR/issue resource so core delivers it to the grant
+				// holder (the author). No agent ids are involved here.
 				if !failed && IsMentionEvent(evType) {
 					aud := ExtractAudience(payload)
 					if aud.Mention() {
-						mp := map[string]any{"mentioned": aud.Author, "actor": aud.Actor, "number": aud.Number,
-							"event_type": evType, "source_event_type": evType}
-						if pm, ok := payload.(map[string]any); ok {
-							if v, ok := pm["repo"]; ok {
-								mp["repo"] = v
+						if child, ok := objectResourceID(repoResourceOf(rt, rid), evType, payload); ok {
+							mp := map[string]any{"mentioned": aud.Author, "actor": aud.Actor, "number": aud.Number,
+								"source_event_type": evType}
+							if pm, ok := payload.(map[string]any); ok {
+								for _, k := range []string{"repo", "owner", "rname", "body", "title"} {
+									if v, ok := pm[k]; ok {
+										mp[k] = v
+									}
+								}
 							}
-							if v, ok := pm["body"]; ok {
-								mp["body"] = v
+							if err := d.notify(ctx, child.RT, child.RID, "user_mentioned", mp); err != nil {
+								d.log.Warn("arp mention dispatch failed", "seq", seq, "target", child.RID, "err", err)
+								failed = true
 							}
-						}
-						for _, trid := range targets {
-							mp["role_resource"] = trid
-							_ = d.notify(ctx, "github.repo", trid, "user_mentioned", mp)
 						}
 					}
 				}
 				if failed {
-					// stop here; retried on the next tick
 					return
 				}
 			}
@@ -213,8 +209,10 @@ func RoleEventSet(role string) map[string]bool {
 	for k := range watcher {
 		developer[k] = true
 	}
+	// Developer only cares about work objects (PR / issue / action runs) and
+	// repo metadata; raw branch pushes and tag deletions are maintainer-only
+	// noise (branch changes surface through PRs).
 	for _, k := range []string{
-		"branch_created", "branch_pushed", "branch_deleted", "tag_deleted",
 		"pr_opened", "pr_updated", "pr_commented", "pr_review_submitted", "pr_merged", "pr_closed", "pr_reopened", "pr_checks_updated",
 		"action_run_queued", "action_run_in_progress", "action_run_completed", "action_run_discovered",
 		"issue_opened", "issue_updated", "issue_commented", "issue_closed", "issue_reopened", "issue_deleted",
@@ -227,6 +225,7 @@ func RoleEventSet(role string) map[string]bool {
 		maintainer[k] = true
 	}
 	for _, k := range []string{
+		"branch_created", "branch_pushed", "branch_deleted", "tag_deleted",
 		"release_published", "release_deleted", "label_created", "label_updated", "label_deleted",
 		"repo_created", "repo_deleted", "hook_rejected",
 	} {
@@ -259,14 +258,100 @@ func RolesForEvent(evType string) []string {
 	return out
 }
 
-// EventTargets returns the ARP resource ids an event should be published to.
-// Events on child resources (github.pr/..., github.branch/..., github.issue/...)
-// are routed to the parent repo's role resources. Events that are not in any
-// role's set return nil (still visible in the REST /events audit log).
-// Events hidden from external (mirror) repos: only maintainer gets
-// mirror_created / mirror_refresh_failed.
-// EventAudience describes who an event is about / mentions, for tooling and
-// targeted routing ("user_mentioned" for PR/issue authors).
+// EventTarget is one ARP resource an event is published to.
+type EventTarget struct {
+	RT  string
+	RID string
+}
+
+// EventTargets returns all ARP resources an event should be published to.
+//
+// Routing model (no agents involved, only resources):
+//   - repo role resources github.repo/<o>/<r>#maintainer|#developer|#watcher
+//     receive every event in their fixed role set (repo-wide fan-out);
+//   - the object's own resource — github.pr/<o>/<r>/<n> or
+//     github.issue/<o>/<r>/<n> — receives the object's events; core delivers
+//     it to whoever holds the grant on that resource (its author/opener).
+//
+// Events on child resources (stored with rt=github.repo in the events table)
+// are still resolved to the child resource id from owner/name/number.
+func EventTargets(rt, rid, evType string, payload any) []EventTarget {
+	repoRID := repoResourceOf(rt, rid)
+	if repoRID == "" {
+		return nil
+	}
+	var out []EventTarget
+	// External mirrors: read-only; only maintainer sees mirror metadata events.
+	if m, ok := payload.(map[string]any); ok {
+		if ro, _ := m["read_only"].(bool); ro {
+			if RoleEventSet("maintainer")[evType] {
+				return []EventTarget{{"github.repo", RoleResourceID(repoRID, "maintainer")}}
+			}
+			return nil
+		}
+	}
+	for _, r := range RolesForEvent(evType) {
+		out = append(out, EventTarget{"github.repo", RoleResourceID(repoRID, r)})
+	}
+	// Object-scoped resource (PR / issue): events carry its number.
+	if child, ok := objectResourceID(repoRID, evType, payload); ok {
+		out = append(out, child)
+	}
+	return out
+}
+
+// objectResourceID maps a repo event to the per-object resource (PR or issue)
+// it belongs to.
+func objectResourceID(repoRID, evType string, payload any) (EventTarget, bool) {
+	rest := strings.TrimPrefix(repoRID, "github.repo/")
+	parts := strings.SplitN(rest, "/", 2)
+	if len(parts) != 2 {
+		return EventTarget{}, false
+	}
+	owner, name := parts[0], parts[1]
+	m, _ := payload.(map[string]any)
+	num := 0
+	if m != nil {
+		switch v := m["number"].(type) {
+		case float64:
+			num = int(v)
+		case int:
+			num = v
+		case int64:
+			num = int(v)
+		}
+	}
+	if num <= 0 {
+		return EventTarget{}, false
+	}
+	switch {
+	case strings.HasPrefix(evType, "pr_"):
+		return EventTarget{"github.pr", "github.pr/" + owner + "/" + name + "/" + strconv.Itoa(num)}, true
+	case strings.HasPrefix(evType, "issue_"):
+		return EventTarget{"github.issue", "github.issue/" + owner + "/" + name + "/" + strconv.Itoa(num)}, true
+	}
+	return EventTarget{}, false
+}
+
+func repoResourceOf(rt, rid string) string {
+	switch rt {
+	case "github.repo":
+		base := rid
+		if i := strings.Index(base, "#"); i >= 0 {
+			base = base[:i]
+		}
+		return base
+	case "github.pr", "github.issue", "github.branch":
+		rest := strings.TrimPrefix(rid, rt+"/")
+		parts := strings.Split(rest, "/")
+		if len(parts) >= 2 {
+			return "github.repo/" + parts[0] + "/" + parts[1]
+		}
+	}
+	return ""
+}
+
+// EventAudience describes who an event is about (local subaccount logins).
 type EventAudience struct {
 	Author    string `json:"author,omitempty"`
 	Actor     string `json:"actor,omitempty"`
@@ -301,9 +386,8 @@ func ExtractAudience(payload any) EventAudience {
 	return a
 }
 
-// Mention is true when another user replied/reviewed/commented on something
-// authored by someone else (author != "" and author != actor), or when a
-// payload names a mentioned subaccount.
+// Mention is true when another subaccount interacts with something authored by
+// someone else.
 func (a EventAudience) Mention() bool {
 	if a.Mentioned != "" && a.Mentioned != a.Actor {
 		return true
@@ -311,8 +395,8 @@ func (a EventAudience) Mention() bool {
 	return a.Author != "" && a.Actor != "" && a.Author != a.Actor
 }
 
-// UserMentionEvents are the interaction events that should notify the author
-// of the PR/issue when someone else acts on it.
+// IsMentionEvent lists interaction events that notify the PR/issue author when
+// someone else acts on it.
 func IsMentionEvent(evType string) bool {
 	switch evType {
 	case "pr_commented", "pr_review_submitted", "pr_merged", "pr_closed", "pr_reopened",
@@ -320,45 +404,6 @@ func IsMentionEvent(evType string) bool {
 		return true
 	}
 	return false
-}
-
-func EventTargets(rt, rid, evType string, payload any) []string {
-	repoRID := repoResourceOf(rt, rid)
-	if repoRID == "" {
-		return nil
-	}
-	// External mirrors are read-only and never notify "developer" events to
-	// anyone but maintainers for discovery metadata.
-	if m, ok := payload.(map[string]any); ok {
-		if ro, _ := m["read_only"].(bool); ro {
-			if RoleEventSet("maintainer")[evType] {
-				return []string{RoleResourceID(repoRID, "maintainer")}
-			}
-		}
-	}
-	var out []string
-	for _, r := range RolesForEvent(evType) {
-		out = append(out, RoleResourceID(repoRID, r))
-	}
-	return out
-}
-
-func repoResourceOf(rt, rid string) string {
-	switch rt {
-	case "github.repo":
-		base := rid
-		if i := strings.Index(base, "#"); i >= 0 {
-			base = base[:i]
-		}
-		return base
-	case "github.pr", "github.issue", "github.branch":
-		rest := strings.TrimPrefix(rid, rt+"/")
-		parts := strings.Split(rest, "/")
-		if len(parts) >= 2 {
-			return "github.repo/" + parts[0] + "/" + parts[1]
-		}
-	}
-	return ""
 }
 
 // MarshalPayload is a small helper for building event payloads consistently.

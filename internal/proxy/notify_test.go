@@ -120,18 +120,19 @@ func TestUnprotectedDefaultBranchEmitsBranchPushed(t *testing.T) {
 	for _, ev := range evs {
 		got[ev]++
 	}
-	for _, role := range []string{"developer", "maintainer"} {
-		if got["branch_pushed@github.repo/acme/plain#"+role] != 1 {
-			t.Fatalf("want one branch_pushed for #%s, got %v", role, evs)
+	// Only maintainer gets raw branch_pushed; developer/watcher do not.
+	if got["branch_pushed@github.repo/acme/plain#maintainer"] != 1 {
+		t.Fatalf("want one branch_pushed for #maintainer, got %v", evs)
+	}
+	for _, role := range []string{"watcher", "developer"} {
+		if got["branch_pushed@github.repo/acme/plain#"+role] != 0 {
+			t.Fatalf("%s must not receive branch_pushed: %v", role, evs)
 		}
 	}
 	for _, role := range []string{"watcher", "developer", "maintainer"} {
 		if got["protected_branch_updated@github.repo/acme/plain#"+role] != 0 {
 			t.Fatalf("unprotected branch emitted protected_branch_updated for #%s: %v", role, evs)
 		}
-	}
-	if got["branch_pushed@github.repo/acme/plain#watcher"] != 0 {
-		t.Fatalf("watcher must not receive branch_pushed: %v", evs)
 	}
 }
 
@@ -248,8 +249,12 @@ func TestUnifiedEventsNoDuplicatesAndCoverage(t *testing.T) {
 		t.Errorf("release_published developer should be 0: %v", counts)
 	}
 	// bob authored issue #1 and PR #1; alice commented/reviewed/merged -> bob is mentioned.
-	if counts["user_mentioned@github.repo/acme/demo#developer"] == 0 {
-		t.Errorf("expected user_mentioned events for bob's PR/issue: %v", counts)
+	// user_mentioned is published only on the PR/issue object resource (no agent/role fan-out).
+	if counts["user_mentioned@github.pr/acme/demo/1"] != 2 {
+		t.Errorf("expected 2 user_mentioned on PR #1 object resource: %v", counts)
+	}
+	if counts["user_mentioned@github.repo/acme/demo#developer"] != 0 || counts["user_mentioned@github.repo/acme/demo#maintainer"] != 0 {
+		t.Errorf("user_mentioned must not fan out to repo role resources: %v", counts)
 	}
 }
 
@@ -314,7 +319,7 @@ func TestRoleNotificationSets(t *testing.T) {
 			t.Fatalf("watcher missing %s", k)
 		}
 	}
-	for _, k := range []string{"pr_commented", "issue_commented", "action_run_completed", "branch_pushed", "user_mentioned"} {
+	for _, k := range []string{"pr_commented", "issue_commented", "action_run_completed", "user_mentioned"} {
 		if w[k] {
 			t.Fatalf("watcher must not have %s", k)
 		}
@@ -325,6 +330,14 @@ func TestRoleNotificationSets(t *testing.T) {
 	for _, k := range []string{"release_published", "repo_deleted", "label_created"} {
 		if d[k] {
 			t.Fatalf("developer must not have %s", k)
+		}
+		if !m[k] {
+			t.Fatalf("maintainer missing %s", k)
+		}
+	}
+	for _, k := range []string{"branch_created", "branch_pushed", "branch_deleted", "tag_deleted"} {
+		if w[k] || d[k] {
+			t.Fatalf("watcher/developer must not have %s", k)
 		}
 		if !m[k] {
 			t.Fatalf("maintainer missing %s", k)

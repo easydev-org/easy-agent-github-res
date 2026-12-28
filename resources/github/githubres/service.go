@@ -394,7 +394,6 @@ var allowedEvents = map[string]map[string]bool{
 	},
 	"developer": {
 		"protected_branch_updated": true, "tag_created": true, "tag_pushed": true, "branch_protection_changed": true,
-		"branch_created": true, "branch_pushed": true, "branch_deleted": true, "tag_deleted": true,
 		"pr_opened": true, "pr_updated": true, "pr_commented": true, "pr_review_submitted": true,
 		"pr_merged": true, "pr_closed": true, "pr_reopened": true, "pr_checks_updated": true,
 		"action_run_queued": true, "action_run_in_progress": true, "action_run_completed": true, "action_run_discovered": true,
