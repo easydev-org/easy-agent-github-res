@@ -690,7 +690,7 @@ func (s *Server) hPulls(w http.ResponseWriter, r *http.Request, sub *Subaccount,
 		if body.MergeMethod == "" {
 			body.MergeMethod = "merge"
 		}
-		pr, err := s.st.MergePR(owner, name, n, body.MergeMethod)
+		pr, err := s.st.MergePRAs(owner, name, n, body.MergeMethod, sub.Login)
 		if err != nil {
 			writeErr(w, 409, err.Error())
 			return
@@ -782,9 +782,11 @@ func prJSON(owner, name string, p PR) map[string]any {
 		"number": p.Number, "title": p.Title, "body": p.Body, "state": p.State,
 		"draft": p.Draft, "mergeable": p.Mergeable,
 		"head": map[string]any{"ref": p.Head}, "base": map[string]any{"ref": p.Base},
-		"user":   map[string]any{"login": p.Author},
-		"merged": p.State == "merged", "merge_commit_sha": p.MergeSHA,
-		"comments": p.Comments,
+		"user":             map[string]any{"login": p.Author},
+		"merged":           p.State == "merged",
+		"merged_by":        map[string]any{"login": p.MergedBy},
+		"merge_commit_sha": p.MergeSHA,
+		"comments":         p.Comments,
 	}
 }
 

@@ -533,7 +533,7 @@ func (s *Server) gqlPRObj(owner, name string, p PR) map[string]any {
 		"state": strings.ToUpper(p.State), "isDraft": p.Draft,
 		"url": "", "createdAt": "2026-01-01T00:00:00Z", "updatedAt": "2026-01-01T00:00:00Z", "closedAt": nil, "mergedAt": nil,
 		"headRefName": p.Head, "baseRefName": p.Base, "headRefOid": headOID, "headRepositoryOwner": map[string]any{"login": p.Author},
-		"author": map[string]any{"login": p.Author}, "mergedBy": nil, "mergeCommit": nil,
+		"author": map[string]any{"login": p.Author}, "mergedBy": map[string]any{"login": p.MergedBy}, "mergeCommit": map[string]any{"oid": p.MergeSHA},
 		"comments":       map[string]any{"totalCount": p.Comments, "nodes": []any{}},
 		"reviews":        map[string]any{"totalCount": 0, "nodes": []any{}},
 		"reviewRequests": map[string]any{"totalCount": 0, "nodes": []any{}},
@@ -982,7 +982,7 @@ func (s *Server) gqlPRMutation(w http.ResponseWriter, sub *Subaccount, q string,
 		if method == "" {
 			method = "MERGE"
 		}
-		pr, err := s.st.MergePR(owner, name, num, method)
+		pr, err := s.st.MergePRAs(owner, name, num, method, eff.Login)
 		if err != nil {
 			writeGraphQL(w, nil, gqlError{Message: err.Error()})
 			return

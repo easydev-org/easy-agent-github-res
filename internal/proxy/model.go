@@ -408,6 +408,12 @@ func (s *Store) ReviewPRAs(owner, name string, number int, event, body, reviewer
 }
 
 func (s *Store) MergePR(owner, name string, number int, method string) (PR, error) {
+	return s.MergePRAs(owner, name, number, method, "")
+}
+
+// MergePRAs merges a PR recording the acting subaccount as merged_by and as
+// the author/committer of a generated merge commit.
+func (s *Store) MergePRAs(owner, name string, number int, method, actor string) (PR, error) {
 	p, err := s.prGet(owner, name, number)
 	if err != nil {
 		return PR{}, err
@@ -421,22 +427,33 @@ func (s *Store) MergePR(owner, name string, number int, method string) (PR, erro
 	if method == "" {
 		method = "merge"
 	}
-	sha, err := MergeBranch(s.RepoDir(owner, name), p.Base, p.Head, method, "maintainer")
+	if actor == "" {
+		actor = "maintainer"
+	}
+	sha, err := MergeBranch(s.RepoDir(owner, name), p.Base, p.Head, method, actor)
 	if err != nil {
 		return PR{}, err
 	}
 	p.State = "merged"
-	p.MergedBy = method
+	p.MergedBy = actor
 	p.MergeSHA = sha
 	if _, err := s.DB.Exec(`UPDATE prs SET state='merged', merge_sha=?, method=?, merged_by=?, updated_at=? WHERE owner=? AND name=? AND number=?`,
-		sha, method, "maintainer", nowRFC(), owner, name, number); err != nil {
+		sha, method, actor, nowRFC(), owner, name, number); err != nil {
 		return PR{}, err
 	}
 	return p, nil
 }
 
 func (s *Store) CreateTag(owner, name, tag, ref, message string) (Tag, error) {
-	sha, err := CreateTag(s.RepoDir(owner, name), tag, ref, "maintainer")
+	return s.CreateTagAs(owner, name, tag, ref, message, "")
+}
+
+// CreateTagAs creates a tag recording the acting subaccount as author.
+func (s *Store) CreateTagAs(owner, name, tag, ref, message, actor string) (Tag, error) {
+	if actor == "" {
+		actor = "maintainer"
+	}
+	sha, err := CreateTag(s.RepoDir(owner, name), tag, ref, actor)
 	if err != nil {
 		return Tag{}, err
 	}
