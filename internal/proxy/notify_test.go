@@ -291,3 +291,55 @@ func TestEventDispatcherResumesCursor(t *testing.T) {
 		}
 	}
 }
+
+// TestRoleNotificationSets asserts the fixed per-role event sets.
+func TestRoleNotificationSets(t *testing.T) {
+	w := RoleEventSet("watcher")
+	d := RoleEventSet("developer")
+	m := RoleEventSet("maintainer")
+	// cumulative
+	for k := range w {
+		if !d[k] || !m[k] {
+			t.Fatalf("watcher event %s missing from developer/maintainer", k)
+		}
+	}
+	for k := range d {
+		if !m[k] {
+			t.Fatalf("developer event %s missing from maintainer", k)
+		}
+	}
+	// content
+	for _, k := range []string{"protected_branch_updated", "tag_created", "tag_pushed", "branch_protection_changed"} {
+		if !w[k] {
+			t.Fatalf("watcher missing %s", k)
+		}
+	}
+	for _, k := range []string{"pr_commented", "issue_commented", "action_run_completed", "branch_pushed", "user_mentioned"} {
+		if w[k] {
+			t.Fatalf("watcher must not have %s", k)
+		}
+		if !d[k] {
+			t.Fatalf("developer missing %s", k)
+		}
+	}
+	for _, k := range []string{"release_published", "repo_deleted", "label_created"} {
+		if d[k] {
+			t.Fatalf("developer must not have %s", k)
+		}
+		if !m[k] {
+			t.Fatalf("maintainer missing %s", k)
+		}
+	}
+	// subaccount authors/actors are enriched in events and user_mentioned fired for others' interactions
+	if !IsMentionEvent("pr_commented") || IsMentionEvent("tag_pushed") {
+		t.Fatal("IsMentionEvent wrong")
+	}
+	aud := ExtractAudience(map[string]any{"author": "bob", "actor": "alice", "number": 1})
+	if !aud.Mention() || aud.Author != "bob" || aud.Actor != "alice" {
+		t.Fatalf("audience = %+v", aud)
+	}
+	self := ExtractAudience(map[string]any{"author": "bob", "actor": "bob", "number": 1})
+	if self.Mention() {
+		t.Fatal("self interaction should not mention")
+	}
+}

@@ -958,7 +958,7 @@ func (s *Service) registerMethods() {
 				}
 			}
 			if role != "watcher" && role != "developer" && role != "maintainer" {
-				return nil, arp.NewError(arp.ErrForbidden, "unknown role resource (want #maintainer|#developer|#watcher)", nil)
+				role = ctx.Role
 			}
 			var evs []string
 			for ev := range allowedEvents[role] {
