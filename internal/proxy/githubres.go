@@ -1,6 +1,8 @@
 package proxy
 
 import (
+	"time"
+
 	"github.com/easydev-org/easy-agent-github-res/resources/github/githubres"
 )
 
@@ -16,6 +18,16 @@ func NewBackend(st *Store) githubres.Backend { return &Backend{Store: st} }
 // IsExternal implements the optional externalRepository interface checked by
 // the ARP service before registering watch subscriptions.
 func (b *Backend) IsExternal(owner, name string) bool { return b.Store.RepoIsExternal(owner, name) }
+
+// EmitEvent records an event in the unified events table (eventSink interface).
+func (b *Backend) EmitEvent(rt, rid, ev string, payload any) {
+	b.Store.emitEvent(rt, rid, ev, payload)
+}
+
+// RecentEventExists implements the dedup interface used by the poller.
+func (b *Backend) RecentEventExists(resourceID, eventType string, window time.Duration, match func(map[string]any) bool) bool {
+	return b.Store.RecentEventExists(resourceID, eventType, window, match)
+}
 
 // ListRepos implements the optional repoLister interface so the ARP poller
 // also diffs repos created through HTTP/GraphQL (not just ARP-provisioned ones).

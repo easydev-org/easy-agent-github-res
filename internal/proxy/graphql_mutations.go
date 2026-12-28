@@ -108,7 +108,11 @@ func (s *Server) gqlIssueMutationResolve(sub *Subaccount, name string, in map[st
 			newState = "closed"
 		}
 		_, _ = s.st.DB.Exec(`UPDATE issues SET state=?, updated_at=? WHERE owner=? AND name=? AND number=?`, newState, nowRFC(), owner, rname, num)
-		s.st.emitEvent("github.repo", "github.repo/"+owner+"/"+rname, "issue_"+newState, map[string]any{"number": num, "actor": eff.Login})
+		evName := "issue_closed"
+		if newState == "open" {
+			evName = "issue_reopened"
+		}
+		s.st.emitEvent("github.repo", "github.repo/"+owner+"/"+rname, evName, map[string]any{"number": num, "actor": eff.Login})
 		obj := s.gqlIssueObjFull(owner, rname, num, title, body, newState, author)
 		return map[string]any{"clientMutationId": inputStr(in, "clientMutationId"), "issue": obj}, nil
 	case "deleteIssue":
@@ -147,6 +151,7 @@ func (s *Server) gqlIssueMutationResolve(sub *Subaccount, name string, in map[st
 				return nil, err
 			}
 			id, _ := res.LastInsertId()
+			s.st.emitEvent("github.repo", "github.repo/"+owner+"/"+rname, "issue_commented", map[string]any{"number": num, "comment_id": id, "body": body, "actor": eff.Login})
 			node := map[string]any{"__typename": "IssueComment", "id": "IC_" + strconv.FormatInt(id, 10), "body": body,
 				"author": s.gqlUserMini(eff.Login), "authorAssociation": "MEMBER", "viewerDidAuthor": true, "includesCreatedEdit": false, "isMinimized": false, "minimizedReason": "", "reactionGroups": []any{}, "editor": nil,
 				"createdAt": "2026-01-01T00:00:00Z", "updatedAt": "2026-01-01T00:00:00Z",

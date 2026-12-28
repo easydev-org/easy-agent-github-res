@@ -2,6 +2,7 @@ package githubres
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"sort"
 	"strings"
@@ -97,7 +98,43 @@ func (p *Poller) tick() {
 	}
 }
 
+// emit records/dispatches an event. When the service has an event-persisting
+// backend (the proxy Store), the event goes into the unified events table and
+// the dispatcher delivers it to ARP; otherwise it falls back to the notifier
+// directly (in-memory Fake used by tests).
 func (p *Poller) emit(ctx context.Context, rt, rid, evType string, payload any) {
+	if p.svc != nil {
+		if es, ok := p.svc.be.(interface {
+			EmitEvent(resourceType, resourceID, eventType string, payload any)
+		}); ok {
+			// De-duplicate: if a write path (REST/GraphQL/git hook) already
+			// recorded the same change recently, don't emit it again from the
+			// snapshot diff.
+			if ded, ok := p.svc.be.(interface {
+				RecentEventExists(resourceID, eventType string, window time.Duration, match func(map[string]any) bool) bool
+			}); ok {
+				if ded.RecentEventExists(rid, evType, 30*time.Second, func(m map[string]any) bool {
+					return matchPollerEvent(evType, m, payload)
+				}) {
+					return
+				}
+				// tag_created vs tag_pushed: a tag push hook already emitted event
+				if evType == "tag_created" {
+					if pm, ok := payload.(map[string]any); ok {
+						tag, _ := pm["tag"].(string)
+						if ded.RecentEventExists(rid, "tag_pushed", 30*time.Second, func(m map[string]any) bool {
+							t, _ := m["tag"].(string)
+							return t == tag
+						}) {
+							return
+						}
+					}
+				}
+			}
+			es.EmitEvent(rt, rid, evType, payload)
+			return
+		}
+	}
 	if p.notify == nil {
 		return
 	}
@@ -116,8 +153,8 @@ func (p *Poller) diffBranch(owner, name, prefix string, prev, cur map[string]str
 		branchRID := BranchType + "/" + owner + "/" + name + "/" + b
 		if !existed {
 			if !protected {
+				_ = branchRID
 				p.emit(context.Background(), RepoType, prefix, "branch_created", map[string]any{"branch": b, "sha": sha})
-				p.emit(context.Background(), BranchType, branchRID, "branch_created", map[string]any{"branch": b, "sha": sha})
 			}
 			continue
 		}
@@ -129,8 +166,8 @@ func (p *Poller) diffBranch(owner, name, prefix string, prev, cur map[string]str
 				"branch": b, "before_sha": old, "after_sha": sha, "forced": false})
 		} else {
 			payload := map[string]any{"branch": b, "before_sha": old, "after_sha": sha}
+			_ = branchRID
 			p.emit(context.Background(), RepoType, prefix, "branch_pushed", payload)
-			p.emit(context.Background(), BranchType, branchRID, "branch_pushed", payload)
 		}
 	}
 	for b, old := range prev {
@@ -142,7 +179,6 @@ func (p *Poller) diffBranch(owner, name, prefix string, prev, cur map[string]str
 			continue
 		}
 		p.emit(context.Background(), RepoType, prefix, "branch_deleted", map[string]any{"branch": b, "sha": old})
-		p.emit(context.Background(), BranchType, BranchType+"/"+owner+"/"+name+"/"+b, "branch_deleted", map[string]any{"branch": b})
 	}
 }
 
@@ -196,28 +232,27 @@ func (p *Poller) diffProtection(prefix string, prev, cur map[string][]string) {
 func (p *Poller) diffPRs(prefix string, prev, cur map[int]PR) {
 	for n, pr := range cur {
 		prRID := PRType + "/" + strings.TrimPrefix(prefix, RepoType+"/") + "/" + itoa(n)
+		_ = prRID
 		old, existed := prev[n]
 		if !existed {
 			p.emit(context.Background(), RepoType, prefix, "pr_opened", map[string]any{"number": n, "title": pr.Title, "head": pr.Head, "base": pr.Base, "draft": pr.Draft})
-			p.emit(context.Background(), PRType, prRID, "pr_opened", map[string]any{"number": n, "title": pr.Title})
 			continue
 		}
 		if old.Title != pr.Title || old.Body != pr.Body {
 			p.emit(context.Background(), RepoType, prefix, "pr_updated", map[string]any{"number": n, "title": pr.Title})
-			p.emit(context.Background(), PRType, prRID, "pr_updated", map[string]any{"number": n, "title": pr.Title})
 		}
 		if old.State != pr.State {
-			if pr.State == "merged" {
+			switch pr.State {
+			case "merged":
 				p.emit(context.Background(), RepoType, prefix, "pr_merged", map[string]any{"number": n, "merged": true, "merge_sha": pr.MergeSHA, "base": pr.Base, "head": pr.Head})
-				p.emit(context.Background(), PRType, prRID, "pr_merged", map[string]any{"number": n, "merged": true})
-			} else {
+			case "closed":
 				p.emit(context.Background(), RepoType, prefix, "pr_closed", map[string]any{"number": n, "merged": false})
-				p.emit(context.Background(), PRType, prRID, "pr_closed", map[string]any{"number": n})
+			case "open":
+				p.emit(context.Background(), RepoType, prefix, "pr_reopened", map[string]any{"number": n})
 			}
 		}
 		if old.Comments != pr.Comments {
 			p.emit(context.Background(), RepoType, prefix, "pr_commented", map[string]any{"number": n, "comments": pr.Comments})
-			p.emit(context.Background(), PRType, prRID, "pr_commented", map[string]any{"number": n})
 		}
 	}
 }
@@ -260,4 +295,44 @@ func itoa(n int) string {
 		b[i] = '-'
 	}
 	return string(b[i:])
+}
+
+// matchPollerEvent compares a recent stored event payload with the poller's
+// payload for the same event type to detect duplicates.
+func matchPollerEvent(evType string, recent map[string]any, cur any) bool {
+	cm, ok := cur.(map[string]any)
+	if !ok {
+		return false
+	}
+	numEq := func(k string) bool {
+		a, b := recent[k], cm[k]
+		if a == nil || b == nil {
+			return false
+		}
+		return fmt.Sprint(a) == fmt.Sprint(b)
+	}
+	eq := func(keys ...string) bool {
+		for _, k := range keys {
+			if !numEq(k) {
+				return false
+			}
+		}
+		return true
+	}
+	switch evType {
+	case "branch_created", "branch_pushed", "branch_deleted":
+		if eq("branch") {
+			if _, hasAfter := cm["after_sha"]; hasAfter {
+				return eq("branch", "after_sha")
+			}
+			return true
+		}
+	case "tag_created", "tag_deleted":
+		return eq("tag")
+	case "pr_opened", "pr_updated", "pr_commented", "pr_merged", "pr_closed", "pr_reopened", "pr_review_submitted":
+		return eq("number")
+	case "action_run_queued", "action_run_in_progress", "action_run_completed":
+		return eq("run_id")
+	}
+	return false
 }

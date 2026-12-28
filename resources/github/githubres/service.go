@@ -123,6 +123,26 @@ type Notifier func(ctx context.Context, resourceType, resourceID, eventType stri
 
 func (s *Service) SetNotifier(n Notifier) { s.poller.notify = n }
 
+// eventSink is implemented by backends that persist events (the proxy Store).
+type eventSink interface {
+	EmitEvent(resourceType, resourceID, eventType string, payload any)
+}
+
+// emitEvent records an event into the persistent event log when the backend
+// supports it (so the ARP dispatcher tails one unified stream), otherwise
+// falls back to publishing directly through the notifier.
+func (s *Service) emitEvent(rt, rid, ev string, payload any) {
+	if es, ok := s.be.(eventSink); ok {
+		es.EmitEvent(rt, rid, ev, payload)
+		return
+	}
+	if s.poller != nil && s.poller.notify != nil {
+		if err := s.poller.notify(context.Background(), rt, rid, ev, payload); err != nil {
+			slog.Warn("github-res emit event", "type", ev, "err", err)
+		}
+	}
+}
+
 // Seed registers a repo locally and in the backend (dev convenience).
 func (s *Service) Seed(owner, name, defaultBranch string, protected ...string) {
 	if f, ok := s.be.(*Fake); ok {
@@ -650,7 +670,7 @@ func (s *Service) registerMethods() {
 			s.branches[ctx.Resource] = append(s.branches[ctx.Resource], a.Name)
 			s.branches[branchRID] = []string{a.Name}
 			s.mu.Unlock()
-			s.notify(context.Background(), RepoType, ctx.Resource, "branch_created", map[string]any{"branch": a.Name, "owner_role": ctx.Role})
+			s.emitEvent(RepoType, ctx.Resource, "branch_created", map[string]any{"branch": a.Name, "owner_role": ctx.Role})
 			return map[string]any{"branch": a.Name, "branch_resource_id": branchRID, "protected": false}, nil
 		})
 	arp.TypedMethod(svc, BranchType, arp.Method{MethodID: "push_commits", Effect: "write", RequiredScope: "repo:write", RequiredRole: "developer",
@@ -670,7 +690,7 @@ func (s *Service) registerMethods() {
 			if err != nil {
 				return nil, arp.NewError(arp.ErrNotFound, err.Error(), nil)
 			}
-			s.notify(context.Background(), BranchType, ctx.Resource, "branch_pushed", map[string]any{"branch": branch, "after_sha": sha, "message": a.Message})
+			s.emitEvent(BranchType, ctx.Resource, "branch_pushed", map[string]any{"branch": branch, "after_sha": sha, "message": a.Message})
 			return map[string]any{"branch": branch, "sha": sha, "files": fileChangesToFiles(a.Files)}, nil
 		})
 	arp.TypedMethod(svc, RepoType, arp.Method{MethodID: "delete_branch", Effect: "write", RequiredScope: "repo:write", RequiredRole: "developer",
@@ -697,7 +717,7 @@ func (s *Service) registerMethods() {
 			if err := s.be.DeleteBranch(owner, name, a.Name); err != nil {
 				return nil, arp.NewError(arp.ErrNotFound, err.Error(), nil)
 			}
-			s.notify(context.Background(), RepoType, ctx.Resource, "branch_deleted", map[string]any{"branch": a.Name})
+			s.emitEvent(RepoType, ctx.Resource, "branch_deleted", map[string]any{"branch": a.Name})
 			return map[string]any{"deleted": a.Name}, nil
 		})
 
@@ -731,7 +751,7 @@ func (s *Service) registerMethods() {
 				return nil, arp.NewError(arp.ErrConflict, err.Error(), nil)
 			}
 			prRID := fmt.Sprintf("%s/%s/%s/%d", PRType, owner, name, pr.Number)
-			s.notify(context.Background(), RepoType, ctx.Resource, "pr_opened", map[string]any{"number": pr.Number, "title": pr.Title, "head": pr.Head, "base": pr.Base, "draft": pr.Draft, "pr_resource_id": prRID})
+			s.emitEvent(RepoType, ctx.Resource, "pr_opened", map[string]any{"number": pr.Number, "title": pr.Title, "head": pr.Head, "base": pr.Base, "draft": pr.Draft, "pr_resource_id": prRID})
 			return map[string]any{"pr": pr, "pr_resource_id": prRID}, nil
 		})
 	arp.TypedMethod(svc, PRType, arp.Method{MethodID: "update_pr", Effect: "write", RequiredScope: "repo:write", RequiredRole: "developer",
@@ -748,7 +768,7 @@ func (s *Service) registerMethods() {
 			if err != nil {
 				return nil, arp.NewError(arp.ErrNotFound, err.Error(), nil)
 			}
-			s.notify(context.Background(), PRType, ctx.Resource, "pr_updated", map[string]any{"number": num, "title": pr.Title})
+			s.emitEvent(PRType, ctx.Resource, "pr_updated", map[string]any{"number": num, "title": pr.Title})
 			return map[string]any{"pr": pr}, nil
 		})
 	arp.TypedMethod(svc, PRType, arp.Method{MethodID: "comment_pr", Effect: "write", RequiredScope: "repo:write", RequiredRole: "developer",
@@ -765,7 +785,7 @@ func (s *Service) registerMethods() {
 			if err != nil {
 				return nil, arp.NewError(arp.ErrNotFound, err.Error(), nil)
 			}
-			s.notify(context.Background(), PRType, ctx.Resource, "pr_commented", map[string]any{"number": num, "comment_id": c.ID, "body": c.Body, "kind": "comment"})
+			s.emitEvent(PRType, ctx.Resource, "pr_commented", map[string]any{"number": num, "comment_id": c.ID, "body": c.Body, "kind": "comment"})
 			return map[string]any{"comment": c}, nil
 		})
 	arp.TypedMethod(svc, PRType, arp.Method{MethodID: "close_pr", Effect: "write", RequiredScope: "repo:write", RequiredRole: "developer",
@@ -779,7 +799,7 @@ func (s *Service) registerMethods() {
 			if err != nil {
 				return nil, arp.NewError(arp.ErrConflict, err.Error(), nil)
 			}
-			s.notify(context.Background(), PRType, ctx.Resource, "pr_closed", map[string]any{"number": num, "merged": false})
+			s.emitEvent(PRType, ctx.Resource, "pr_closed", map[string]any{"number": num, "merged": false})
 			return map[string]any{"pr": pr}, nil
 		})
 	// review/merge on repo resource: maintainer only (any PR), developer forbidden
@@ -793,7 +813,7 @@ func (s *Service) registerMethods() {
 			if err := s.be.ReviewPR(owner, name, a.Number, a.Event, a.Body); err != nil {
 				return nil, arp.NewError(arp.ErrNotFound, err.Error(), nil)
 			}
-			s.notify(context.Background(), RepoType, ctx.Resource, "pr_review_submitted", map[string]any{"number": a.Number, "state": a.Event, "body": a.Body})
+			s.emitEvent(RepoType, ctx.Resource, "pr_review_submitted", map[string]any{"number": a.Number, "state": a.Event, "body": a.Body})
 			return map[string]any{"reviewed": a.Number, "state": a.Event}, nil
 		})
 	arp.TypedMethod(svc, RepoType, arp.Method{MethodID: "merge_pr", Effect: "write", RequiredScope: "repo:write", RequiredRole: "maintainer",
@@ -811,7 +831,7 @@ func (s *Service) registerMethods() {
 			if err != nil {
 				return nil, arp.NewError(arp.ErrConflict, err.Error(), nil)
 			}
-			s.notify(context.Background(), RepoType, ctx.Resource, "pr_merged", map[string]any{"number": a.Number, "merged": true, "merge_sha": pr.MergeSHA, "base": pr.Base, "head": pr.Head, "method": method})
+			s.emitEvent(RepoType, ctx.Resource, "pr_merged", map[string]any{"number": a.Number, "merged": true, "merge_sha": pr.MergeSHA, "base": pr.Base, "head": pr.Head, "method": method})
 			return map[string]any{"pr": pr}, nil
 		})
 
@@ -827,7 +847,7 @@ func (s *Service) registerMethods() {
 			if err != nil {
 				return nil, arp.NewError(arp.ErrConflict, err.Error(), nil)
 			}
-			s.notify(context.Background(), RepoType, ctx.Resource, "tag_created", map[string]any{"tag": tag.Name, "sha": tag.SHA})
+			s.emitEvent(RepoType, ctx.Resource, "tag_created", map[string]any{"tag": tag.Name, "sha": tag.SHA})
 			return map[string]any{"tag": tag}, nil
 		})
 	arp.TypedMethod(svc, RepoType, arp.Method{MethodID: "delete_tag", Effect: "write", RequiredScope: "repo:tag", RequiredRole: "maintainer",
@@ -840,7 +860,7 @@ func (s *Service) registerMethods() {
 			if err := s.be.DeleteTag(owner, name, a.Name); err != nil {
 				return nil, arp.NewError(arp.ErrConflict, err.Error(), nil)
 			}
-			s.notify(context.Background(), RepoType, ctx.Resource, "tag_deleted", map[string]any{"tag": a.Name})
+			s.emitEvent(RepoType, ctx.Resource, "tag_deleted", map[string]any{"tag": a.Name})
 			return map[string]any{"deleted": a.Name}, nil
 		})
 
@@ -859,7 +879,7 @@ func (s *Service) registerMethods() {
 			if err != nil {
 				return nil, arp.NewError(arp.ErrNotFound, err.Error(), nil)
 			}
-			s.notify(context.Background(), RepoType, ctx.Resource, "action_run_queued", map[string]any{"run_id": run.ID, "workflow": a.Workflow, "ref": a.Ref, "status": "queued"})
+			s.emitEvent(RepoType, ctx.Resource, "action_run_queued", map[string]any{"run_id": run.ID, "workflow": a.Workflow, "ref": a.Ref, "status": "queued"})
 			maxWait := s.optRunMaxWait()
 			deadline := time.Now().Add(maxWait)
 			lastStatus := ""
@@ -885,10 +905,10 @@ func (s *Service) registerMethods() {
 					if cur.Status == "queued" {
 						ev = "action_run_queued"
 					}
-					s.notify(context.Background(), RepoType, ctx.Resource, ev, map[string]any{"run_id": cur.ID, "workflow": cur.Workflow, "ref": cur.Ref, "status": cur.Status})
+					s.emitEvent(RepoType, ctx.Resource, ev, map[string]any{"run_id": cur.ID, "workflow": cur.Workflow, "ref": cur.Ref, "status": cur.Status})
 				}
 				if cur.Status == "completed" {
-					s.notify(context.Background(), RepoType, ctx.Resource, "action_run_completed", map[string]any{
+					s.emitEvent(RepoType, ctx.Resource, "action_run_completed", map[string]any{
 						"run_id": cur.ID, "workflow": cur.Workflow, "ref": cur.Ref, "status": cur.Status,
 						"conclusion": cur.Conclusion, "html_url": cur.URL, "duration_s": cur.DurationS})
 					ok := cur.Conclusion == "success"

@@ -19,10 +19,11 @@ import (
 
 // Store is the SQLite metadata database + bare git repositories under Dir.
 type Store struct {
-	Dir  string
-	Host string
-	DB   *sql.DB
-	mu   sync.Mutex
+	Dir         string
+	Host        string
+	DB          *sql.DB
+	mu          sync.Mutex
+	EventsWaker func() // optional: wakes the ARP event dispatcher after an insert
 }
 
 const schema = `
@@ -261,6 +262,9 @@ func (s *Store) nextCounter(owner, name, kind string) (int, error) {
 func (s *Store) emitEvent(rt, rid, ev string, payload any) {
 	b, _ := json.Marshal(payload)
 	_, _ = s.DB.Exec(`INSERT INTO events(resource_type,resource_id,event_type,payload_json) VALUES(?,?,?,?)`, rt, rid, ev, string(b))
+	if s.EventsWaker != nil {
+		s.EventsWaker()
+	}
 }
 
 // Subaccount is a local identity mapped to a parent GitHub account with a role.
@@ -584,4 +588,31 @@ func (s *Store) RunMappings(localID int64) []map[string]any {
 		}
 	}
 	return out
+}
+
+// RecentEventExists reports whether an event matching (resourceID, eventType,
+// match) was recorded within the given window. Used by the poller to avoid
+// duplicating events that a write path already emitted.
+func (s *Store) RecentEventExists(resourceID, eventType string, window time.Duration, match func(payload map[string]any) bool) bool {
+	cutoff := time.Now().UTC().Add(-window).Format("2006-01-02 15:04:05")
+	rows, err := s.DB.Query(`SELECT payload_json FROM events
+		WHERE resource_id=? AND event_type=? AND created_at>=? ORDER BY seq DESC LIMIT 50`, resourceID, eventType, cutoff)
+	if err != nil {
+		return false
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var raw string
+		if rows.Scan(&raw) != nil {
+			continue
+		}
+		var payload map[string]any
+		if json.Unmarshal([]byte(raw), &payload) != nil {
+			continue
+		}
+		if match == nil || match(payload) {
+			return true
+		}
+	}
+	return false
 }

@@ -153,6 +153,16 @@ func main() {
 			svc.SetNotifier(func(c context.Context, rt, rid, evType string, payload any) error {
 				return as.NotifyEvent(c, rt, rid, evType, payload)
 			})
+			// Unified event dispatch: tail the persistent events table and publish
+			// each new event to ARP. Every write path (REST/GraphQL/hooks/ARP)
+			// records into that table; the poller does too. Exactly one delivery
+			// path, no duplicates.
+			disp := proxy.NewEventDispatcher(st, func(c context.Context, rt, rid, evType string, payload any) error {
+				return as.NotifyEvent(c, rt, rid, evType, payload)
+			}, 500*time.Millisecond, slog.Default())
+			st.EventsWaker = disp.Wake
+			disp.Start(ctx)
+			defer disp.Stop()
 			svc.PollerStart(ctx)
 			go func() {
 				if err := as.Run(ctx); err != nil {

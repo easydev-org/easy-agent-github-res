@@ -1108,6 +1108,13 @@ func (s *Server) hIssues(w http.ResponseWriter, r *http.Request, sub *Subaccount
 		_ = json.NewDecoder(r.Body).Decode(&body)
 		if body.State != "" {
 			_, _ = s.st.DB.Exec(`UPDATE issues SET state=?, updated_at=? WHERE owner=? AND name=? AND number=?`, body.State, nowRFC(), owner, name, n)
+			ev := "issue_updated"
+			if body.State == "closed" {
+				ev = "issue_closed"
+			} else if body.State == "open" {
+				ev = "issue_reopened"
+			}
+			s.repoEvent(owner, name, ev, map[string]any{"number": n, "state": body.State, "actor": sub.Login})
 		}
 		if body.Title != "" {
 			_, _ = s.st.DB.Exec(`UPDATE issues SET title=?, updated_at=? WHERE owner=? AND name=? AND number=?`, body.Title, nowRFC(), owner, name, n)
@@ -1147,8 +1154,10 @@ func (s *Server) hIssues(w http.ResponseWriter, r *http.Request, sub *Subaccount
 				Body string `json:"body"`
 			}
 			_ = json.NewDecoder(r.Body).Decode(&body)
-			_, _ = s.st.DB.Exec(`INSERT INTO issue_comments(owner,name,issue_number,author,body,created_at) VALUES(?,?,?,?,?,?)`, owner, name, n, sub.Login, body.Body, nowRFC())
-			writeJSON(w, 201, map[string]any{"body": body.Body, "user": map[string]any{"login": sub.Login}})
+			res, _ := s.st.DB.Exec(`INSERT INTO issue_comments(owner,name,issue_number,author,body,created_at) VALUES(?,?,?,?,?,?)`, owner, name, n, sub.Login, body.Body, nowRFC())
+			cid, _ := res.LastInsertId()
+			s.repoEvent(owner, name, "issue_commented", map[string]any{"number": n, "comment_id": cid, "body": body.Body, "actor": sub.Login})
+			writeJSON(w, 201, map[string]any{"id": cid, "body": body.Body, "user": map[string]any{"login": sub.Login}})
 			return
 		}
 	}
