@@ -1,0 +1,413 @@
+package proxy
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+)
+
+// Worker drains the outbox and talks to the real GitHub REST API. It is the
+// ONLY component that ever contacts github.com. When no GitHub token is
+// configured the worker still marks runs as "awaiting upstream" (no network).
+type Worker struct {
+	st       *Store
+	token    string // fallback GitHub token if account has none
+	apiBase  string
+	poll     time.Duration
+	interval time.Duration
+	client   *http.Client
+	log      *slog.Logger
+}
+
+type WorkerOptions struct {
+	Token   string
+	APIBase string // default https://api.github.com
+	Proxy   string // optional HTTP(S) proxy URL for outbound GitHub traffic (e.g. http://mihomo.infra.svc:7890); default: HTTPS_PROXY env
+	Poll    time.Duration
+	Every   time.Duration
+	Log     *slog.Logger
+}
+
+func NewWorker(st *Store, opt WorkerOptions) *Worker {
+	if opt.APIBase == "" {
+		opt.APIBase = "https://api.github.com"
+	}
+	if opt.Poll <= 0 {
+		opt.Poll = 5 * time.Second
+	}
+	if opt.Every <= 0 {
+		opt.Every = 1 * time.Second
+	}
+	if opt.Log == nil {
+		opt.Log = slog.Default()
+	}
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	if opt.Proxy != "" {
+		if pu, err := url.Parse(opt.Proxy); err == nil {
+			tr.Proxy = http.ProxyURL(pu)
+		} else {
+			opt.Log.Warn("invalid github proxy URL; falling back to env proxy", "proxy", opt.Proxy, "err", err)
+		}
+	} else {
+		tr.Proxy = http.ProxyFromEnvironment
+	}
+	return &Worker{st: st, token: opt.Token, apiBase: strings.TrimRight(opt.APIBase, "/"), poll: opt.Poll,
+		interval: opt.Every, client: &http.Client{Timeout: 30 * time.Second, Transport: tr}, log: opt.Log}
+}
+
+func (w *Worker) Run(ctx context.Context) {
+	t := time.NewTicker(w.interval)
+	defer t.Stop()
+	lastPoll := time.Time{}
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			w.drainOutbox(ctx)
+			if w.token != "" && time.Since(lastPoll) >= w.poll {
+				w.syncRuns(ctx)
+				lastPoll = time.Now()
+			}
+		}
+	}
+}
+
+type outboxRow struct {
+	ID      int64
+	Kind    string
+	Payload string
+}
+
+func (w *Worker) drainOutbox(ctx context.Context) {
+	rows, err := w.st.DB.Query(`SELECT id,kind,payload_json FROM outbox WHERE done_at='' AND attempts<5 ORDER BY id LIMIT 20`)
+	if err != nil {
+		return
+	}
+	var items []outboxRow
+	for rows.Next() {
+		var it outboxRow
+		if err := rows.Scan(&it.ID, &it.Kind, &it.Payload); err == nil {
+			items = append(items, it)
+		}
+	}
+	rows.Close()
+	for _, it := range items {
+		var err error
+		switch it.Kind {
+		case "dispatch":
+			err = w.dispatch(ctx, it.Payload)
+		case "cancel":
+			err = w.cancel(ctx, it.Payload)
+		default:
+			err = nil
+		}
+		if err != nil {
+			_, _ = w.st.DB.Exec(`UPDATE outbox SET attempts=attempts+1, error=? WHERE id=?`, err.Error(), it.ID)
+			w.log.Warn("outbox item failed", "kind", it.Kind, "err", err)
+		} else {
+			_, _ = w.st.DB.Exec(`UPDATE outbox SET done_at=?, error='' WHERE id=?`, nowRFC(), it.ID)
+		}
+	}
+}
+
+func (w *Worker) accountToken(owner string) string {
+	var tok string
+	_ = w.st.DB.QueryRow(`SELECT github_token FROM accounts WHERE name=?`, owner).Scan(&tok)
+	if tok == "" {
+		tok = w.token
+	}
+	return tok
+}
+
+type dispatchPayload struct {
+	RunID    int64  `json:"run_id"`
+	Owner    string `json:"owner"`
+	Name     string `json:"name"`
+	Workflow string `json:"workflow"`
+	Ref      string `json:"ref"`
+}
+
+func (w *Worker) dispatch(ctx context.Context, payload string) error {
+	var p dispatchPayload
+	if err := json.Unmarshal([]byte(payload), &p); err != nil {
+		return err
+	}
+	var inputs string
+	var actor string
+	if err := w.st.DB.QueryRow(`SELECT inputs_json, actor FROM action_runs WHERE id=?`, p.RunID).Scan(&inputs, &actor); err != nil {
+		return nil // run gone
+	}
+	tok := w.accountToken(p.Owner)
+	var upstreamURL string
+	if tok != "" {
+		wf := strings.TrimSuffix(p.Workflow, ".yml")
+		wf = strings.TrimSuffix(wf, ".yaml")
+		body := map[string]any{"ref": p.Ref}
+		var in map[string]string
+		_ = json.Unmarshal([]byte(inputs), &in)
+		if len(in) > 0 {
+			body["inputs"] = in
+		}
+		b, _ := json.Marshal(body)
+		url := fmt.Sprintf("%s/repos/%s/%s/actions/workflows/%s/dispatches", w.apiBase, p.Owner, p.Name, wf)
+		req, _ := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(b))
+		w.setGH(req, tok)
+		req.Header.Set("Accept", "application/vnd.github+json")
+		resp, err := w.client.Do(req)
+		if err != nil {
+			return err
+		}
+		io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode >= 300 {
+			return fmt.Errorf("github dispatch %s: status %d", url, resp.StatusCode)
+		}
+		// workflow_dispatch returns 204 with no run id; find the created run on next poll.
+		upstreamURL = fmt.Sprintf("https://github.com/%s/%s/actions", p.Owner, p.Name)
+		_, _ = w.st.DB.Exec(`UPDATE action_runs SET sync_state='dispatched', sync_error='', url=?, last_synced_at=? WHERE id=?`, upstreamURL, nowRFC(), p.RunID)
+	} else {
+		_, _ = w.st.DB.Exec(`UPDATE action_runs SET sync_state='awaiting_github_token', sync_error='no github token configured; workflow not dispatched' WHERE id=?`, p.RunID)
+	}
+	return nil
+}
+
+func (w *Worker) cancel(ctx context.Context, payload string) error {
+	var p struct {
+		RunID int64  `json:"run_id"`
+		Owner string `json:"owner"`
+		Name  string `json:"name"`
+	}
+	if err := json.Unmarshal([]byte(payload), &p); err != nil {
+		return err
+	}
+	var upID int64
+	_ = w.st.DB.QueryRow(`SELECT upstream_run_id FROM action_runs WHERE id=?`, p.RunID).Scan(&upID)
+	tok := w.accountToken(p.Owner)
+	if tok == "" || upID == 0 {
+		return nil
+	}
+	url := fmt.Sprintf("%s/repos/%s/%s/actions/runs/%d/cancel", w.apiBase, p.Owner, p.Name, upID)
+	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, url, nil)
+	w.setGH(req, tok)
+	resp, err := w.client.Do(req)
+	if err != nil {
+		return err
+	}
+	io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	return nil
+}
+
+func (w *Worker) setGH(req *http.Request, tok string) {
+	req.Header.Set("Authorization", "Bearer "+tok)
+	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
+	req.Header.Set("User-Agent", "easy-agent-github-proxy")
+}
+
+// syncRuns polls GitHub for runs that were dispatched and updates local cache
+// (status, jobs, conclusion, logs).
+func (w *Worker) syncRuns(ctx context.Context) {
+	rows, err := w.st.DB.Query(`SELECT id,owner,name,workflow,ref,upstream_run_id FROM action_runs
+		WHERE sync_state IN ('dispatched','pending_dispatch') AND status NOT IN ('completed') ORDER BY id LIMIT 50`)
+	if err != nil {
+		return
+	}
+	type runRow struct {
+		id                   int64
+		owner, name, wf, ref string
+		upID                 int64
+	}
+	var runs []runRow
+	for rows.Next() {
+		var r runRow
+		if rows.Scan(&r.id, &r.owner, &r.name, &r.wf, &r.ref, &r.upID) == nil {
+			runs = append(runs, r)
+		}
+	}
+	rows.Close()
+	for _, r := range runs {
+		tok := w.accountToken(r.owner)
+		if tok == "" {
+			continue
+		}
+		if r.upID == 0 {
+			// Look up the most recent workflow_dispatch run for this workflow/branch.
+			upID := w.findRun(ctx, tok, r.owner, r.name, r.wf, strings.TrimPrefix(r.ref, "refs/heads/"))
+			if upID == 0 {
+				continue
+			}
+			_, _ = w.st.DB.Exec(`UPDATE action_runs SET upstream_run_id=? WHERE id=?`, upID, r.id)
+			r.upID = upID
+		}
+		w.fetchRun(ctx, tok, r.owner, r.name, r.id, r.upID)
+	}
+}
+
+func (w *Worker) findRun(ctx context.Context, tok, owner, name, wf, branch string) int64 {
+	url := fmt.Sprintf("%s/repos/%s/%s/actions/runs?event=workflow_dispatch&per_page=20", w.apiBase, owner, name)
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	w.setGH(req, tok)
+	resp, err := w.client.Do(req)
+	if err != nil {
+		return 0
+	}
+	defer resp.Body.Close()
+	var out struct {
+		WorkflowRuns []struct {
+			ID         int64  `json:"id"`
+			Path       string `json:"path"`
+			HeadBranch string `json:"head_branch"`
+		} `json:"workflow_runs"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&out)
+	want := wf
+	if !strings.Contains(want, "/") {
+		want = ".github/workflows/" + strings.TrimSuffix(strings.TrimSuffix(wf, ".yml"), ".yaml") + ".yml"
+	}
+	for _, r := range out.WorkflowRuns {
+		if r.Path == want && (r.HeadBranch == branch || branch == "") {
+			return r.ID
+		}
+	}
+	return 0
+}
+
+func (w *Worker) fetchRun(ctx context.Context, tok, owner, name string, localID, upID int64) {
+	url := fmt.Sprintf("%s/repos/%s/%s/actions/runs/%d", w.apiBase, owner, name, upID)
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	w.setGH(req, tok)
+	resp, err := w.client.Do(req)
+	if err != nil {
+		_, _ = w.st.DB.Exec(`UPDATE action_runs SET sync_error=? WHERE id=?`, err.Error(), localID)
+		return
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 300 {
+		_, _ = w.st.DB.Exec(`UPDATE action_runs SET sync_error=? WHERE id=?`, fmt.Sprintf("github status %d", resp.StatusCode), localID)
+		return
+	}
+	var r struct {
+		Status     string `json:"status"`
+		Conclusion string `json:"conclusion"`
+		HTMLURL    string `json:"html_url"`
+		RunStarted string `json:"run_started_at"`
+		UpdatedAt  string `json:"updated_at"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&r); err != nil {
+		return
+	}
+	concl := r.Conclusion
+	if concl == "" {
+		concl = ""
+	}
+	var dur int
+	if r.RunStarted != "" && r.UpdatedAt != "" {
+		if a, e1 := time.Parse(time.RFC3339, r.RunStarted); e1 == nil {
+			if b, e2 := time.Parse(time.RFC3339, r.UpdatedAt); e2 == nil {
+				dur = int(b.Sub(a).Seconds())
+			}
+		}
+	}
+	_, _ = w.st.DB.Exec(`UPDATE action_runs SET status=?, conclusion=?, url=?, duration_s=?, last_synced_at=?, sync_error='' WHERE id=?`,
+		r.Status, concl, r.HTMLURL, dur, nowRFC(), localID)
+	w.fetchJobs(ctx, tok, owner, name, localID, upID)
+	if r.Status == "completed" {
+		w.fetchLogs(ctx, tok, owner, name, localID, upID)
+		_, _ = w.st.DB.Exec(`UPDATE action_runs SET sync_state='synced' WHERE id=?`, localID)
+		w.st.emitEvent("github.repo", "github.repo/"+owner+"/"+name, "action_run_completed",
+			map[string]any{"run_id": localID, "status": r.Status, "conclusion": concl})
+	}
+}
+
+func (w *Worker) fetchJobs(ctx context.Context, tok, owner, name string, localID, upID int64) {
+	url := fmt.Sprintf("%s/repos/%s/%s/actions/runs/%d/jobs", w.apiBase, owner, name, upID)
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	w.setGH(req, tok)
+	resp, err := w.client.Do(req)
+	if err != nil {
+		return
+	}
+	defer resp.Body.Close()
+	var out struct {
+		Jobs []struct {
+			ID          int64  `json:"id"`
+			Name        string `json:"name"`
+			Status      string `json:"status"`
+			Conclusion  string `json:"conclusion"`
+			StartedAt   string `json:"started_at"`
+			CompletedAt string `json:"completed_at"`
+			RunnerName  string `json:"runner_name"`
+			Steps       []any  `json:"steps"`
+		} `json:"jobs"`
+	}
+	if json.NewDecoder(resp.Body).Decode(&out) != nil {
+		return
+	}
+	for _, j := range out.Jobs {
+		steps, _ := json.Marshal(j.Steps)
+		var existing int64
+		_ = w.st.DB.QueryRow(`SELECT id FROM action_jobs WHERE run_id=? AND upstream_job_id=?`, localID, j.ID).Scan(&existing)
+		if existing > 0 {
+			_, _ = w.st.DB.Exec(`UPDATE action_jobs SET name=?,status=?,conclusion=?,runner_name=?,started_at=?,completed_at=?,steps_json=? WHERE id=?`,
+				j.Name, j.Status, j.Conclusion, j.RunnerName, j.StartedAt, j.CompletedAt, string(steps), existing)
+		} else {
+			_, _ = w.st.DB.Exec(`INSERT INTO action_jobs(run_id,upstream_job_id,name,status,conclusion,runner_name,started_at,completed_at,steps_json) VALUES(?,?,?,?,?,?,?,?,?)`,
+				localID, j.ID, j.Name, j.Status, j.Conclusion, j.RunnerName, j.StartedAt, j.CompletedAt, string(steps))
+		}
+	}
+}
+
+func (w *Worker) fetchLogs(ctx context.Context, tok, owner, name string, localID, upID int64) {
+	rows, err := w.st.DB.Query(`SELECT id,upstream_job_id FROM action_jobs WHERE run_id=? AND upstream_job_id>0`, localID)
+	if err != nil {
+		return
+	}
+	type job struct{ id, up int64 }
+	var jobs []job
+	for rows.Next() {
+		var j job
+		if rows.Scan(&j.id, &j.up) == nil {
+			jobs = append(jobs, j)
+		}
+	}
+	rows.Close()
+	for _, j := range jobs {
+		var have int
+		_ = w.st.DB.QueryRow(`SELECT COUNT(*) FROM action_logs WHERE run_id=? AND job_id=?`, localID, j.id).Scan(&have)
+		if have > 0 {
+			continue
+		}
+		url := fmt.Sprintf("%s/repos/%s/%s/actions/jobs/%d/logs", w.apiBase, owner, name, j.up)
+		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+		w.setGH(req, tok)
+		resp, err := w.client.Do(req)
+		if err != nil {
+			continue
+		}
+		data, _ := io.ReadAll(io.LimitReader(resp.Body, 50<<20))
+		resp.Body.Close()
+		if resp.StatusCode >= 300 {
+			continue
+		}
+		p := filepath.Join(w.st.Dir, "logs", fmt.Sprintf("run-%d-job-%d.log", localID, j.id))
+		if err := os.WriteFile(p, data, 0644); err != nil {
+			continue
+		}
+		sum := sha256.Sum256(data)
+		_, _ = w.st.DB.Exec(`INSERT INTO action_logs(run_id,job_id,path,size,sha256,fetched_at) VALUES(?,?,?,?,?,?)
+			ON CONFLICT(run_id,job_id) DO UPDATE SET path=excluded.path,size=excluded.size,sha256=excluded.sha256,fetched_at=excluded.fetched_at`,
+			localID, j.id, p, len(data), hex.EncodeToString(sum[:]), nowRFC())
+	}
+}

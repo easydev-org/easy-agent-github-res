@@ -1,11 +1,20 @@
-// github-res is the GitHub repository resource service (ARP over NATS).
-// Dev default uses an in-memory fake GitHub backend (seed via flags or HTTP);
-// -github-token mode (not implemented in prototype) would use the real API.
+// github-res is the local github-proxy + ARP GitHub resource service.
+//
+// It exposes:
+//   - local GitHub-compatible REST subset under /api/v3 (for lgh)
+//   - Git Smart HTTP at /<owner>/<repo>.git
+//   - admin API under /admin (accounts/subaccounts/repos/events)
+//   - ARP resource service over NATS (github.repo/branch/pr types)
+//
+// Storage: bare git repositories under <dir>/repos/<owner>/<repo>.git and
+// SQLite metadata in <dir>/proxy.db. Workflow runs are NOT executed locally:
+// an outbound worker dispatches them to real GitHub Actions when a GitHub
+// token is configured, and caches run/job/log state locally. lgh only reads
+// the local cache.
 package main
 
 import (
 	"context"
-	"encoding/json"
 	"flag"
 	"log/slog"
 	"net/http"
@@ -14,33 +23,44 @@ import (
 	"time"
 
 	"github.com/easydev-org/easy-agent-core/arp"
+	"github.com/easydev-org/easy-agent-github-res/internal/proxy"
 	"github.com/easydev-org/easy-agent-github-res/resources/github/githubres"
 	"github.com/nats-io/nats.go"
 )
 
 func main() {
 	var (
-		addr     = flag.String("addr", ":8091", "admin/debug HTTP address")
-		natsURL  = flag.String("nats", "nats://127.0.0.1:4222", "NATS URL (dev: core's embedded NATS)")
-		poll     = flag.Duration("poll", 2*time.Second, "poller interval for protected branches/tags/branches/PRs/actions")
-		runPoll  = flag.Duration("run-poll", 400*time.Millisecond, "run_action polling interval")
-		fakeRepo = flag.String("seed", "", "dev: seed fake repos, e.g. 'easydev-org/easy-agent:main:main,release/*'")
-		runDelay = flag.Duration("run-delay", 1500*time.Millisecond, "dev: fake action run duration")
+		dir        = flag.String("dir", ".", "data directory (repos/ + proxy.db + logs/)")
+		addr       = flag.String("addr", "127.0.0.1:8095", "proxy HTTP listen address")
+		host       = flag.String("host", "http://127.0.0.1:8095", "advertised base URL for clone/html URLs")
+		adminToken = flag.String("admin-token", "", "admin API token (X-Admin-Token); empty = no auth (dev)")
+		ghToken    = flag.String("github-token", "", "fallback GitHub token for outbound worker (also per account via admin API)")
+		ghAPI      = flag.String("github-api", "https://api.github.com", "GitHub REST base for outbound worker")
+		ghProxy    = flag.String("github-proxy", "", "HTTP(S) proxy URL for outbound GitHub traffic, e.g. http://mihomo.infra.svc:7890 (default: HTTPS_PROXY/HTTP_PROXY env)")
+		natsURL    = flag.String("nats", "nats://127.0.0.1:4222", "NATS URL for ARP resource service (empty = ARP disabled)")
+		poll       = flag.Duration("poll", 15*time.Second, "ARP poller interval")
+		runPoll    = flag.Duration("run-poll", 800*time.Millisecond, "run_action polling interval")
+		syncPoll   = flag.Duration("sync-poll", 5*time.Second, "outbound GitHub sync interval")
+		worker     = flag.Bool("worker", true, "enable outbound GitHub worker (no-op without token)")
+		seed       = flag.String("seed", "", "dev: seed repos as 'owner/name:default_branch:protected,protected;...'")
 	)
 	flag.Parse()
-	// Lifetime: if started by the launcher, die (with the whole process group)
-	// when the launcher exits.
 	arp.WatchParentDeath()
-	fake := githubres.NewFake()
-	fake.SetRunDelay(*runDelay)
-	// seed repos: "owner/name:default_branch:protected,protected"
-	for _, spec := range strings.Split(*fakeRepo, ";") {
+
+	st, err := proxy.Open(*dir)
+	if err != nil {
+		slog.Error("open store", "err", err)
+		os.Exit(1)
+	}
+	defer st.Close()
+
+	for _, spec := range strings.Split(*seed, ";") {
 		spec = strings.TrimSpace(spec)
 		if spec == "" {
 			continue
 		}
 		parts := strings.Split(spec, ":")
-		if len(parts) < 3 {
+		if len(parts) < 2 {
 			continue
 		}
 		on := strings.SplitN(parts[0], "/", 2)
@@ -48,106 +68,59 @@ func main() {
 			continue
 		}
 		var prot []string
-		for _, p := range strings.Split(parts[2], ",") {
-			if p = strings.TrimSpace(p); p != "" {
-				prot = append(prot, p)
+		if len(parts) >= 3 {
+			for _, p := range strings.Split(parts[2], ",") {
+				if p = strings.TrimSpace(p); p != "" {
+					prot = append(prot, p)
+				}
 			}
 		}
-		fake.Seed(on[0], on[1], parts[1], prot...)
+		if err := st.Seed(on[0], on[1], parts[1], "", prot...); err != nil {
+			slog.Warn("seed failed", "repo", parts[0], "err", err)
+		}
 	}
-	svc := githubres.New(githubres.Options{Backend: fake, PollEvery: *poll, RunPoll: *runPoll})
-	// seed helper for dev
-	nc, err := nats.Connect(*natsURL, nats.Name("arp:"+githubres.ServiceID))
-	if err != nil {
-		slog.Error("nats connect", "err", err)
-		os.Exit(1)
-	}
-	srv := arp.NewServer(svc.ARP(), arp.Options{NATSConn: nc})
+
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	// Poller publishes events through the ARP server's event channel.
-	// We wire the notifier via a small adapter that uses the SDK server.
-	svc.SetNotifier(func(c context.Context, rt, rid, evType string, payload any) error {
-		if s := getPublisher(); s != nil {
-			return s(c, rt, rid, evType, payload)
-		}
-		return nil
-	})
-	// exporter needs server's NotifyEvent -> wrap server in closure below
-	pub := func(c context.Context, rt, rid, evType string, payload any) error {
-		return srv.NotifyEvent(c, rt, rid, evType, payload)
-	}
-	setPublisher(pub)
-	svc.PollerStart(ctx)
-	go gosemover{}.run(ctx, svc, fake, srv)
 
+	srv := proxy.NewServer(st, *adminToken, *host)
+	httpSrv := &http.Server{Addr: *addr, Handler: srv.Handler()}
 	go func() {
-		mux := http.NewServeMux()
-		mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
-			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "service": githubres.ServiceID})
-		})
-		// dev-only: POST /v1/seed {"owner","name","default_branch","protected":[]}
-		mux.HandleFunc("/v1/seed", func(w http.ResponseWriter, r *http.Request) {
-			var req struct {
-				Owner         string   `json:"owner"`
-				Name          string   `json:"name"`
-				DefaultBranch string   `json:"default_branch"`
-				Protected     []string `json:"protected"`
-			}
-			_ = json.NewDecoder(r.Body).Decode(&req)
-			if req.Owner == "" || req.Name == "" || req.DefaultBranch == "" {
-				http.Error(w, "owner/name/default_branch required", 400)
-				return
-			}
-			fake.Seed(req.Owner, req.Name, req.DefaultBranch, req.Protected...)
-			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
-		})
-		// dev-only: POST /v1/mutate {"owner","name","action":"tag","tag":"v1"} or push branch
-		mux.HandleFunc("/v1/mutate", func(w http.ResponseWriter, r *http.Request) {
-			var req struct {
-				Owner, Name, Action, Branch, Tag, Ref, SHA string
-			}
-			_ = json.NewDecoder(r.Body).Decode(&req)
-			var err error
-			switch req.Action {
-			case "tag":
-				_, err = fake.CreateTag(req.Owner, req.Name, req.Tag, req.Ref, "")
-			case "untag":
-				err = fake.DeleteTag(req.Owner, req.Name, req.Tag)
-			case "push":
-				_, err = fake.PushCommits(req.Owner, req.Name, req.Branch, "external push", nil)
-			case "protect":
-				fake.Seed(req.Owner, req.Name, "main", req.Branch)
-			}
-			w.Header().Set("Content-Type", "application/json")
-			if err != nil {
-				_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": err.Error()})
-				return
-			}
-			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
-		})
-		slog.Info("github-res admin listening", "addr", *addr)
-		_ = http.ListenAndServe(*addr, mux)
+		slog.Info("github-proxy listening", "addr", *addr, "host", *host, "dir", *dir)
+		if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+			slog.Error("http server", "err", err)
+			os.Exit(1)
+		}
 	}()
 
-	slog.Info("github-res starting", "nats", *natsURL, "poll", poll.String())
-	if err := srv.Run(ctx); err != nil {
-		slog.Error("arp run", "err", err)
-		os.Exit(1)
+	if *worker {
+		w := proxy.NewWorker(st, proxy.WorkerOptions{Token: *ghToken, APIBase: *ghAPI, Proxy: *ghProxy, Poll: *syncPoll, Log: slog.Default()})
+		go w.Run(ctx)
 	}
-}
 
-// simple global publisher indirection for the main wiring
-var publisher func(context.Context, string, string, string, any) error
+	if *natsURL != "" {
+		nc, err := nats.Connect(*natsURL, nats.Name("arp:"+githubres.ServiceID))
+		if err != nil {
+			slog.Warn("nats connect failed; ARP service disabled", "err", err)
+		} else {
+			defer nc.Close()
+			svc := githubres.New(githubres.Options{Backend: proxy.NewBackend(st), PollEvery: *poll, RunPoll: *runPoll})
+			as := arp.NewServer(svc.ARP(), arp.Options{NATSConn: nc})
+			svc.SetNotifier(func(c context.Context, rt, rid, evType string, payload any) error {
+				return as.NotifyEvent(c, rt, rid, evType, payload)
+			})
+			svc.PollerStart(ctx)
+			go func() {
+				if err := as.Run(ctx); err != nil {
+					slog.Error("arp run", "err", err)
+				}
+			}()
+			slog.Info("github-res ARP registered", "nats", *natsURL)
+		}
+	}
 
-func setPublisher(p func(context.Context, string, string, string, any) error) { publisher = p }
-func getPublisher() func(context.Context, string, string, string, any) error  { return publisher }
-
-type gosemover struct{}
-
-func (gosemover) run(ctx context.Context, svc *githubres.Service, fake *githubres.Fake, srv *arp.Server) {
 	<-ctx.Done()
-	svc.PollerStop()
+	shutdownCtx, cf := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cf()
+	_ = httpSrv.Shutdown(shutdownCtx)
 }

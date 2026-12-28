@@ -1,0 +1,342 @@
+// Package proxy implements the local-only github-proxy: a real on-disk store
+// (bare git repositories + SQLite metadata), subaccount→role mapping, a REST
+// subset compatible with lgh, Git Smart HTTP, and (later) an outbound sync
+// worker. Nothing in lgh talks to GitHub; only the worker (if configured) does.
+package proxy
+
+import (
+	"database/sql"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	_ "modernc.org/sqlite"
+)
+
+// Store is the SQLite metadata database + bare git repositories under Dir.
+type Store struct {
+	Dir string
+	DB  *sql.DB
+	mu  sync.Mutex
+}
+
+const schema = `
+CREATE TABLE IF NOT EXISTS repos (
+  owner TEXT NOT NULL, name TEXT NOT NULL, default_branch TEXT NOT NULL DEFAULT 'main',
+  description TEXT NOT NULL DEFAULT '', protected_json TEXT NOT NULL DEFAULT '[]',
+  source TEXT NOT NULL DEFAULT 'local', upstream_url TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  PRIMARY KEY (owner, name)
+);
+CREATE TABLE IF NOT EXISTS branches_owner (
+  owner TEXT NOT NULL, name TEXT NOT NULL, branch TEXT NOT NULL,
+  principal TEXT NOT NULL DEFAULT '',
+  PRIMARY KEY (owner, name, branch)
+);
+CREATE TABLE IF NOT EXISTS prs (
+  owner TEXT NOT NULL, name TEXT NOT NULL, number INTEGER NOT NULL,
+  title TEXT NOT NULL, body TEXT NOT NULL DEFAULT '', state TEXT NOT NULL DEFAULT 'open',
+  head TEXT NOT NULL, base TEXT NOT NULL, author TEXT NOT NULL DEFAULT '',
+  draft INTEGER NOT NULL DEFAULT 0, mergeable INTEGER NOT NULL DEFAULT 1,
+  merged_by TEXT NOT NULL DEFAULT '', merge_sha TEXT NOT NULL DEFAULT '',
+  method TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+  PRIMARY KEY (owner, name, number)
+);
+CREATE TABLE IF NOT EXISTS comments (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, owner TEXT NOT NULL, name TEXT NOT NULL,
+  pr_number INTEGER NOT NULL, author TEXT NOT NULL DEFAULT '', body TEXT NOT NULL,
+  kind TEXT NOT NULL DEFAULT 'comment', created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE TABLE IF NOT EXISTS reviews (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, owner TEXT NOT NULL, name TEXT NOT NULL,
+  pr_number INTEGER NOT NULL, reviewer TEXT NOT NULL DEFAULT '', state TEXT NOT NULL,
+  body TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE TABLE IF NOT EXISTS issues (
+  owner TEXT NOT NULL, name TEXT NOT NULL, number INTEGER NOT NULL,
+  title TEXT NOT NULL, body TEXT NOT NULL DEFAULT '', state TEXT NOT NULL DEFAULT 'open',
+  author TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+  PRIMARY KEY (owner, name, number)
+);
+CREATE TABLE IF NOT EXISTS issue_comments (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, owner TEXT NOT NULL, name TEXT NOT NULL,
+  issue_number INTEGER NOT NULL, author TEXT NOT NULL DEFAULT '', body TEXT NOT NULL,
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE TABLE IF NOT EXISTS action_runs (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, owner TEXT NOT NULL, name TEXT NOT NULL,
+  workflow TEXT NOT NULL, ref TEXT NOT NULL, head_sha TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'queued', conclusion TEXT NOT NULL DEFAULT '',
+  url TEXT NOT NULL DEFAULT '', duration_s INTEGER NOT NULL DEFAULT 0,
+  upstream_run_id INTEGER NOT NULL DEFAULT 0, attempt INTEGER NOT NULL DEFAULT 1,
+  inputs_json TEXT NOT NULL DEFAULT '{}', actor TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  started_at TEXT NOT NULL DEFAULT '', completed_at TEXT NOT NULL DEFAULT '',
+  sync_state TEXT NOT NULL DEFAULT 'pending_dispatch', last_synced_at TEXT NOT NULL DEFAULT '',
+  sync_error TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_runs_repo ON action_runs(owner, name, id);
+CREATE TABLE IF NOT EXISTS action_jobs (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, run_id INTEGER NOT NULL, upstream_job_id INTEGER NOT NULL DEFAULT 0,
+  name TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'queued', conclusion TEXT NOT NULL DEFAULT '',
+  runner_name TEXT NOT NULL DEFAULT '', started_at TEXT NOT NULL DEFAULT '',
+  completed_at TEXT NOT NULL DEFAULT '', steps_json TEXT NOT NULL DEFAULT '[]'
+);
+CREATE TABLE IF NOT EXISTS action_logs (
+  run_id INTEGER NOT NULL, job_id INTEGER NOT NULL, path TEXT NOT NULL,
+  size INTEGER NOT NULL DEFAULT 0, sha256 TEXT NOT NULL DEFAULT '',
+  fetched_at TEXT NOT NULL DEFAULT (datetime('now')), PRIMARY KEY (run_id, job_id)
+);
+CREATE TABLE IF NOT EXISTS accounts (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE,
+  github_token TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE TABLE IF NOT EXISTS subaccounts (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, account TEXT NOT NULL, login TEXT NOT NULL UNIQUE,
+  role TEXT NOT NULL, scope TEXT NOT NULL DEFAULT '*', token TEXT NOT NULL UNIQUE,
+  disabled INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE TABLE IF NOT EXISTS events (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT, resource_type TEXT NOT NULL, resource_id TEXT NOT NULL,
+  event_type TEXT NOT NULL, payload_json TEXT NOT NULL DEFAULT '{}',
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE TABLE IF NOT EXISTS outbox (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, payload_json TEXT NOT NULL DEFAULT '{}',
+  attempts INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  done_at TEXT NOT NULL DEFAULT '', error TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS sync_cursors (
+  key TEXT PRIMARY KEY, cursor TEXT NOT NULL DEFAULT '', etag TEXT NOT NULL DEFAULT '',
+  last_synced_at TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS counters (
+  owner TEXT NOT NULL, name TEXT NOT NULL, kind TEXT NOT NULL, value INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (owner, name, kind)
+);
+CREATE TABLE IF NOT EXISTS whitelist (
+  kind TEXT NOT NULL, value TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  PRIMARY KEY (kind, value)
+);
+CREATE TABLE IF NOT EXISTS watches (
+  resource_id TEXT NOT NULL, event_type TEXT NOT NULL,
+  PRIMARY KEY (resource_id, event_type)
+);
+`
+
+// Open opens (creating if needed) the store under dir and initializes the
+// bare repository directory.
+func Open(dir string) (*Store, error) {
+	if err := os.MkdirAll(filepath.Join(dir, "repos"), 0755); err != nil {
+		return nil, err
+	}
+	if err := os.MkdirAll(filepath.Join(dir, "logs"), 0755); err != nil {
+		return nil, err
+	}
+	db, err := sql.Open("sqlite", "file:"+filepath.Join(dir, "proxy.db")+"?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)")
+	if err != nil {
+		return nil, err
+	}
+	db.SetMaxOpenConns(1)
+	if _, err := db.Exec(schema); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("schema: %w", err)
+	}
+	return &Store{Dir: dir, DB: db}, nil
+}
+
+func (s *Store) Close() error { return s.DB.Close() }
+
+// RepoDir returns the bare git repository path for owner/name.
+func (s *Store) RepoDir(owner, name string) string {
+	return filepath.Join(s.Dir, "repos", owner, name+".git")
+}
+
+func nowRFC() string { return time.Now().UTC().Format(time.RFC3339) }
+
+// nextCounter atomically allocates the next number for (owner,name,kind).
+func (s *Store) nextCounter(owner, name, kind string) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	tx, err := s.DB.Begin()
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	var v int
+	err = tx.QueryRow(`SELECT value FROM counters WHERE owner=? AND name=? AND kind=?`, owner, name, kind).Scan(&v)
+	if err == sql.ErrNoRows {
+		v = 0
+	} else if err != nil {
+		return 0, err
+	}
+	v++
+	if _, err := tx.Exec(`INSERT INTO counters(owner,name,kind,value) VALUES(?,?,?,?)
+		ON CONFLICT(owner,name,kind) DO UPDATE SET value=excluded.value`, owner, name, kind, v); err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return v, nil
+}
+
+// emitEvent records an event in the events table (for lgh events / SSE and for
+// the ARP notifier).
+func (s *Store) emitEvent(rt, rid, ev string, payload any) {
+	b, _ := json.Marshal(payload)
+	_, _ = s.DB.Exec(`INSERT INTO events(resource_type,resource_id,event_type,payload_json) VALUES(?,?,?,?)`, rt, rid, ev, string(b))
+}
+
+// Subaccount is a local identity mapped to a parent GitHub account with a role.
+type Subaccount struct {
+	ID       int64  `json:"id"`
+	Account  string `json:"account"`
+	Login    string `json:"login"`
+	Role     string `json:"role"`
+	Scope    string `json:"scope"`
+	Token    string `json:"token,omitempty"`
+	Disabled bool   `json:"disabled"`
+}
+
+// CreateAccount registers (or returns) a parent account.
+func (s *Store) CreateAccount(name, githubToken string) error {
+	_, err := s.DB.Exec(`INSERT INTO accounts(name, github_token) VALUES(?,?)
+		ON CONFLICT(name) DO UPDATE SET github_token=CASE WHEN excluded.github_token<>'' THEN excluded.github_token ELSE accounts.github_token END`, name, githubToken)
+	return err
+}
+
+// CreateSubaccount creates a subaccount under account with role and a random token.
+func (s *Store) CreateSubaccount(account, login, role, scope, token string) error {
+	if role != "maintainer" && role != "developer" && role != "watcher" {
+		return fmt.Errorf("invalid role %q (maintainer|developer|watcher)", role)
+	}
+	if scope == "" {
+		scope = "*"
+	}
+	if token == "" {
+		token = NewToken()
+	}
+	_, err := s.DB.Exec(`INSERT INTO subaccounts(account,login,role,scope,token) VALUES(?,?,?,?,?)`, account, login, role, scope, token)
+	return err
+}
+
+// SubaccountByToken resolves a bearer/token header to a subaccount.
+func (s *Store) SubaccountByToken(token string) (*Subaccount, error) {
+	if token == "" {
+		return nil, fmt.Errorf("missing token")
+	}
+	var a Subaccount
+	var dis int
+	err := s.DB.QueryRow(`SELECT id,account,login,role,scope,token,disabled FROM subaccounts WHERE token=?`, token).
+		Scan(&a.ID, &a.Account, &a.Login, &a.Role, &a.Scope, &a.Token, &dis)
+	if err != nil {
+		return nil, fmt.Errorf("invalid token")
+	}
+	a.Disabled = dis != 0
+	if a.Disabled {
+		return nil, fmt.Errorf("subaccount disabled")
+	}
+	return &a, nil
+}
+
+// ListSubaccounts lists subaccounts for an account (or all if account=="").
+func (s *Store) ListSubaccounts(account string) ([]Subaccount, error) {
+	q := `SELECT id,account,login,role,scope,token,disabled FROM subaccounts`
+	var args []any
+	if account != "" {
+		q += ` WHERE account=?`
+		args = append(args, account)
+	}
+	q += ` ORDER BY id`
+	rows, err := s.DB.Query(q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Subaccount
+	for rows.Next() {
+		var a Subaccount
+		var dis int
+		if err := rows.Scan(&a.ID, &a.Account, &a.Login, &a.Role, &a.Scope, &a.Token, &dis); err != nil {
+			return nil, err
+		}
+		a.Disabled = dis != 0
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
+// whitelist kinds
+const (
+	WhiteOrg  = "org"
+	WhiteRepo = "repo"
+)
+
+// AddWhitelist adds an org or repo (owner/name) to the whitelist.
+func (s *Store) AddWhitelist(kind, value string) error {
+	if kind != WhiteOrg && kind != WhiteRepo {
+		return fmt.Errorf("invalid whitelist kind %q (org|repo)", kind)
+	}
+	value = strings.Trim(strings.TrimSpace(value), "/")
+	if value == "" {
+		return fmt.Errorf("empty whitelist value")
+	}
+	if kind == WhiteRepo && !strings.Contains(value, "/") {
+		return fmt.Errorf("repo whitelist value must be owner/name")
+	}
+	_, err := s.DB.Exec(`INSERT INTO whitelist(kind,value) VALUES(?,?) ON CONFLICT(kind,value) DO NOTHING`, kind, value)
+	return err
+}
+
+// RemoveWhitelist removes an entry from the whitelist.
+func (s *Store) RemoveWhitelist(kind, value string) error {
+	_, err := s.DB.Exec(`DELETE FROM whitelist WHERE kind=? AND value=?`, kind, strings.Trim(strings.TrimSpace(value), "/"))
+	return err
+}
+
+// ListWhitelist returns all whitelist entries as kind -> values.
+func (s *Store) ListWhitelist() (map[string][]string, error) {
+	rows, err := s.DB.Query(`SELECT kind,value FROM whitelist ORDER BY kind,value`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string][]string{WhiteOrg: {}, WhiteRepo: {}}
+	for rows.Next() {
+		var k, v string
+		if err := rows.Scan(&k, &v); err != nil {
+			return nil, err
+		}
+		out[k] = append(out[k], v)
+	}
+	return out, rows.Err()
+}
+
+// RepoIsLocal reports whether owner/name was created via the proxy (source=local).
+func (s *Store) RepoIsLocal(owner, name string) bool {
+	var source string
+	if err := s.DB.QueryRow(`SELECT source FROM repos WHERE owner=? AND name=?`, owner, name).Scan(&source); err != nil {
+		return false
+	}
+	return source == "local"
+}
+
+// RepoWhitelisted reports whether maintainer/developer privileges are allowed
+// on owner/name: true if the repo was created via the proxy, or its repo or
+// org is explicitly whitelisted. Everything else is limited to watcher/tourist.
+func (s *Store) RepoWhitelisted(owner, name string) bool {
+	if s.RepoIsLocal(owner, name) {
+		return true
+	}
+	var n int
+	_ = s.DB.QueryRow(`SELECT COUNT(*) FROM whitelist WHERE (kind='repo' AND value=?) OR (kind='org' AND value=?)`,
+		owner+"/"+name, owner).Scan(&n)
+	return n > 0
+}

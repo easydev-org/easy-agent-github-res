@@ -1,0 +1,1319 @@
+package proxy
+
+import (
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/cgi"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+// Server is the local-only HTTP API (REST subset + Git Smart HTTP + admin).
+type Server struct {
+	st         *Store
+	adminToken string
+	host       string // advertised host for clone URLs
+	mu         sync.Mutex
+	hookRole   map[string]string // "owner/name|token" -> role for pre-receive
+}
+
+func NewServer(st *Store, adminToken, host string) *Server {
+	if host == "" {
+		host = "http://127.0.0.1:8095"
+	}
+	return &Server{st: st, adminToken: adminToken, host: strings.TrimRight(host, "/")}
+}
+
+func (s *Server) Handler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, 200, map[string]any{"ok": true, "service": "github-proxy"})
+	})
+	mux.HandleFunc("/api/v3/", s.api)
+	mux.HandleFunc("/admin/", s.admin)
+	mux.HandleFunc("/", s.gitHTTP)
+	return mux
+}
+
+func writeJSON(w http.ResponseWriter, code int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	_ = json.NewEncoder(w).Encode(v)
+}
+func writeErr(w http.ResponseWriter, code int, msg string) {
+	writeJSON(w, code, map[string]any{"message": msg, "documentation_url": s_doc})
+}
+
+const s_doc = "https://docs.github.com/rest"
+
+// auth resolves the caller's subaccount from the Authorization header.
+func (s *Server) auth(r *http.Request) (*Subaccount, error) {
+	tok := ""
+	if a := r.Header.Get("Authorization"); strings.HasPrefix(strings.ToLower(a), "token ") {
+		tok = strings.TrimSpace(a[6:])
+	} else if strings.HasPrefix(strings.ToLower(a), "bearer ") {
+		tok = strings.TrimSpace(a[7:])
+	} else if t := r.URL.Query().Get("token"); t != "" {
+		tok = t
+	} else if t := r.Header.Get("X-Token"); t != "" {
+		tok = t
+	}
+	return s.st.SubaccountByToken(tok)
+}
+
+// roleLevel returns 30/20/10/5 for maintainer/developer/watcher/tourist.
+func roleLevel(role string) int {
+	switch role {
+	case "maintainer":
+		return 30
+	case "developer":
+		return 20
+	case "watcher":
+		return 10
+	case "tourist":
+		return 5
+	}
+	return 0
+}
+
+// effectiveRole applies the whitelist policy: maintainer/developer privileges
+// are only granted on repos created via the proxy or on whitelisted repos/orgs.
+// All other repos are downgraded to watcher (read-only).
+func (s *Server) effectiveRole(sub *Subaccount, owner, name string) string {
+	if sub == nil {
+		return "tourist"
+	}
+	if roleLevel(sub.Role) >= 20 && !s.st.RepoWhitelisted(owner, name) {
+		return "watcher"
+	}
+	return sub.Role
+}
+
+// repoSub returns a copy of sub with the effective role for owner/name.
+func (s *Server) repoSub(sub *Subaccount, owner, name string) *Subaccount {
+	if sub == nil {
+		return &Subaccount{Login: "anonymous", Role: "tourist"}
+	}
+	cp := *sub
+	cp.Role = s.effectiveRole(sub, owner, name)
+	return &cp
+}
+
+func (s *Server) api(w http.ResponseWriter, r *http.Request) {
+	sub, err := s.auth(r)
+	if err != nil {
+		if r.Method == http.MethodGet {
+			// anonymous "tourist": read-only visibility into public proxy repos
+			sub = &Subaccount{Login: "anonymous", Role: "tourist", Account: "", Scope: ""}
+		} else {
+			writeErr(w, 401, err.Error())
+			return
+		}
+	}
+	p := strings.TrimPrefix(r.URL.Path, "/api/v3")
+	p = strings.TrimRight(p, "/")
+	parts := strings.Split(strings.TrimPrefix(p, "/"), "/")
+	switch {
+	case p == "/user" && r.Method == http.MethodGet:
+		s.hUser(w, sub)
+	case p == "/auth/token" && r.Method == http.MethodGet:
+		writeJSON(w, 200, map[string]any{"token": cfgToken(r)})
+	case p == "/rate_limit":
+		writeJSON(w, 200, map[string]any{"resources": map[string]any{"core": map[string]any{"limit": 5000, "remaining": 5000}}})
+	case len(parts) == 3 && parts[0] == "orgs" && parts[2] == "repos":
+		s.hOrgRepos(w, r, sub, parts[1])
+	case len(parts) == 2 && parts[0] == "users" && parts[1] == "repos":
+		s.hOrgRepos(w, r, sub, sub.Account)
+	case len(parts) == 2 && parts[0] == "user" && parts[1] == "repos":
+		s.hOrgRepos(w, r, sub, sub.Account)
+	case len(parts) >= 3 && parts[0] == "repos":
+		s.hRepo(w, r, sub, parts[1], parts[2], parts[3:])
+	case len(parts) >= 2 && parts[0] == "search":
+		s.hSearch(w, r, sub, parts[1])
+	default:
+		writeErr(w, 404, "not found: "+p)
+	}
+}
+
+func (s *Server) hUser(w http.ResponseWriter, sub *Subaccount) {
+	writeJSON(w, 200, map[string]any{
+		"login": sub.Login, "id": sub.ID, "type": "User",
+		"name": sub.Login, "account": sub.Account, "role": sub.Role, "scope": sub.Scope,
+	})
+}
+
+func (s *Server) hOrgRepos(w http.ResponseWriter, r *http.Request, sub *Subaccount, org string) {
+	if r.Method == http.MethodGet {
+		rows, err := s.st.DB.Query(`SELECT owner,name,default_branch,description FROM repos WHERE owner=? ORDER BY name`, org)
+		if err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+		defer rows.Close()
+		var out []map[string]any
+		for rows.Next() {
+			var owner, name, db, desc string
+			if err := rows.Scan(&owner, &name, &db, &desc); err != nil {
+				continue
+			}
+			out = append(out, map[string]any{
+				"id": name, "name": name, "full_name": owner + "/" + name, "owner": map[string]any{"login": owner},
+				"default_branch": db, "description": desc, "private": false,
+				"html_url": s.host + "/" + owner + "/" + name, "clone_url": s.host + "/" + owner + "/" + name + ".git",
+			})
+		}
+		if out == nil {
+			out = []map[string]any{}
+		}
+		writeJSON(w, 200, out)
+		return
+	}
+	if r.Method == http.MethodPost {
+		if roleLevel(sub.Role) < 20 {
+			writeErr(w, 403, "developer role required to create repos")
+			return
+		}
+		var body struct {
+			Name          string   `json:"name"`
+			Description   string   `json:"description"`
+			DefaultBranch string   `json:"default_branch"`
+			Protected     []string `json:"protected"`
+		}
+		if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&body); err != nil || body.Name == "" {
+			writeErr(w, 422, "name is required")
+			return
+		}
+		if body.DefaultBranch == "" {
+			body.DefaultBranch = "main"
+		}
+		if err := s.st.Seed(org, body.Name, body.DefaultBranch, body.Description, body.Protected...); err != nil {
+			writeErr(w, 422, err.Error())
+			return
+		}
+		s.st.emitEvent("github.repo", "github.repo/"+org+"/"+body.Name, "repo_created", map[string]any{"actor": sub.Login})
+		writeJSON(w, 201, map[string]any{
+			"id": body.Name, "name": body.Name, "full_name": org + "/" + body.Name,
+			"owner": map[string]any{"login": org}, "default_branch": body.DefaultBranch,
+			"description": body.Description, "private": false,
+			"html_url": s.host + "/" + org + "/" + body.Name, "clone_url": s.host + "/" + org + "/" + body.Name + ".git",
+		})
+		return
+	}
+	writeErr(w, 405, "method not allowed")
+}
+
+func (s *Server) repoEvent(owner, name, ev string, payload any) {
+	s.st.emitEvent("github.repo", "github.repo/"+owner+"/"+name, ev, payload)
+}
+
+func (s *Server) hRepo(w http.ResponseWriter, r *http.Request, sub *Subaccount, owner, name string, rest []string) {
+	repo, err := s.st.Repo2(owner, name)
+	if err != nil {
+		writeErr(w, 404, err.Error())
+		return
+	}
+	// whitelist policy: non-whitelisted repos only allow watcher/tourist.
+	// (repos created via the proxy or listed in the whitelist keep their role)
+	sub = s.repoSub(sub, owner, name)
+	if len(rest) == 0 {
+		if r.Method == http.MethodGet {
+			writeJSON(w, 200, map[string]any{
+				"id": name, "name": name, "full_name": owner + "/" + name, "owner": map[string]any{"login": owner},
+				"default_branch": repo.DefaultBranch, "description": repo.Description, "private": false,
+				"html_url": s.host + "/" + owner + "/" + name, "clone_url": s.host + "/" + owner + "/" + name + ".git",
+				"whitelisted": s.st.RepoWhitelisted(owner, name), "effective_role": sub.Role,
+				"permissions": map[string]any{"admin": sub.Role == "maintainer", "push": roleLevel(sub.Role) >= 20, "pull": true},
+			})
+			return
+		}
+		writeErr(w, 405, "method not allowed")
+		return
+	}
+	sub2 := rest[0]
+	switch sub2 {
+	case "branches":
+		s.hBranches(w, r, sub, owner, name, rest[1:])
+	case "tags":
+		tags, _ := s.st.Tags(owner, name)
+		writeJSON(w, 200, tags)
+	case "contents":
+		s.hContents(w, r, sub, owner, name, strings.Join(rest[1:], "/"))
+	case "git":
+		s.hGit(w, r, sub, owner, name, rest[1:])
+	case "pulls":
+		s.hPulls(w, r, sub, owner, name, rest[1:])
+	case "issues":
+		s.hIssues(w, r, sub, owner, name, rest[1:])
+	case "actions":
+		s.hActions(w, r, sub, owner, name, rest[1:])
+	case "events":
+		evs, _, _ := s.st.Events(0, "github.repo/"+owner+"/"+name, 100)
+		writeJSON(w, 200, evs)
+	case "protection":
+		prot, _ := s.st.Protected(owner, name)
+		var out []map[string]any
+		for _, p := range prot {
+			out = append(out, map[string]any{"branch": p.Branch, "rules": p.Rules})
+		}
+		if out == nil {
+			out = []map[string]any{}
+		}
+		writeJSON(w, 200, out)
+	default:
+		writeErr(w, 404, "not found: "+sub2)
+	}
+}
+
+func (s *Server) hBranches(w http.ResponseWriter, r *http.Request, sub *Subaccount, owner, name string, rest []string) {
+	if len(rest) == 0 && r.Method == http.MethodGet {
+		brs, err := s.st.Branches(owner, name)
+		if err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+		var out []map[string]any
+		for _, b := range brs {
+			// developer sees own branches + protected + default
+			own := s.st.BranchOwner(owner, name, b.Name)
+			if lv := roleLevel(sub.Role); lv >= 20 && lv < 30 && own != "" && own != sub.Login {
+				continue
+			}
+			out = append(out, map[string]any{"name": b.Name, "commit": map[string]any{"sha": b.SHA},
+				"protected": s.st.repoProtected(owner, name)[b.Name] != nil})
+		}
+		if out == nil {
+			out = []map[string]any{}
+		}
+		writeJSON(w, 200, out)
+		return
+	}
+	if len(rest) == 1 && r.Method == http.MethodGet {
+		brs, _ := s.st.Branches(owner, name)
+		for _, b := range brs {
+			if b.Name == rest[0] {
+				writeJSON(w, 200, map[string]any{"name": b.Name, "commit": map[string]any{"sha": b.SHA},
+					"protected": s.st.repoProtected(owner, name)[b.Name] != nil})
+				return
+			}
+		}
+		writeErr(w, 404, "branch not found")
+		return
+	}
+	if len(rest) == 1 && r.Method == http.MethodDelete {
+		if roleLevel(sub.Role) < 20 {
+			writeErr(w, 403, "developer role required")
+			return
+		}
+		b := rest[0]
+		if s.st.repoProtected(owner, name)[b] != nil {
+			writeErr(w, 422, "protected branch cannot be deleted")
+			return
+		}
+		own := s.st.BranchOwner(owner, name, b)
+		if sub.Role != "maintainer" && own != "" && own != sub.Login {
+			writeErr(w, 403, "developer can only delete own branches")
+			return
+		}
+		if err := s.st.DeleteBranch(owner, name, b); err != nil {
+			writeErr(w, 404, err.Error())
+			return
+		}
+		s.repoEvent(owner, name, "branch_deleted", map[string]any{"branch": b, "actor": sub.Login})
+		w.WriteHeader(204)
+		return
+	}
+	writeErr(w, 405, "method not allowed")
+}
+
+func (s *Server) hContents(w http.ResponseWriter, r *http.Request, sub *Subaccount, owner, name, p string) {
+	if r.Method != http.MethodGet {
+		writeErr(w, 405, "read-only in v1")
+		return
+	}
+	ref := r.URL.Query().Get("ref")
+	if ref == "" {
+		repo, _ := s.st.Repo2(owner, name)
+		ref = repo.DefaultBranch
+	}
+	if p == "" {
+		// list directory: use git ls-tree
+		dir := s.st.RepoDir(owner, name)
+		out, err := gitOut(dir, "ls-tree", "--name-only", ref)
+		if err != nil {
+			writeErr(w, 404, err.Error())
+			return
+		}
+		var items []map[string]any
+		for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
+			if line == "" {
+				continue
+			}
+			items = append(items, map[string]any{"name": line, "path": line, "type": "file"})
+		}
+		if items == nil {
+			items = []map[string]any{}
+		}
+		writeJSON(w, 200, items)
+		return
+	}
+	b64, err := s.st.ReadFile(owner, name, ref, p)
+	if err != nil {
+		writeErr(w, 404, err.Error())
+		return
+	}
+	data, _ := base64.StdEncoding.DecodeString(b64)
+	writeJSON(w, 200, map[string]any{"name": filepath.Base(p), "path": p, "encoding": "base64", "content": b64, "size": len(data)})
+}
+
+func gitOut(dir string, args ...string) (string, error) {
+	return git(dir, "local", args...)
+}
+
+func (s *Server) hGit(w http.ResponseWriter, r *http.Request, sub *Subaccount, owner, name string, rest []string) {
+	// /git/ref/heads/<branch>, /git/refs/heads/<branch>
+	if len(rest) >= 3 && (rest[0] == "ref" || rest[0] == "refs") {
+		branch := strings.Join(rest[2:], "/")
+		dir := s.st.RepoDir(owner, name)
+		switch r.Method {
+		case http.MethodGet:
+			sha := RefSHA(dir, "refs/heads/"+branch)
+			if sha == "" {
+				writeErr(w, 404, "ref not found")
+				return
+			}
+			writeJSON(w, 200, map[string]any{"ref": "refs/heads/" + branch, "object": map[string]any{"sha": sha, "type": "commit"}})
+		case http.MethodPost: // create ref
+			if roleLevel(sub.Role) < 20 {
+				writeErr(w, 403, "developer role required")
+				return
+			}
+			var body struct {
+				Ref string `json:"ref"`
+				SHA string `json:"sha"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			br := strings.TrimPrefix(body.Ref, "refs/heads/")
+			if br == body.Ref || br == "" {
+				// creating git/refs with ref path
+				br = strings.Join(rest[2:], "/")
+			}
+			if s.st.repoProtected(owner, name)[br] != nil {
+				writeErr(w, 422, "protected branch name")
+				return
+			}
+			if err := s.st.CreateBranch(owner, name, br, body.SHA); err != nil {
+				writeErr(w, 422, err.Error())
+				return
+			}
+			s.st.SetBranchOwner(owner, name, br, sub.Login)
+			s.repoEvent(owner, name, "branch_created", map[string]any{"branch": br, "actor": sub.Login})
+			sha := RefSHA(dir, "refs/heads/"+br)
+			writeJSON(w, 201, map[string]any{"ref": "refs/heads/" + br, "object": map[string]any{"sha": sha, "type": "commit"}})
+		case http.MethodPatch:
+			// not needed
+			writeErr(w, 501, "not implemented")
+		case http.MethodDelete:
+			if roleLevel(sub.Role) < 20 {
+				writeErr(w, 403, "developer role required")
+				return
+			}
+			if s.st.repoProtected(owner, name)[branch] != nil {
+				writeErr(w, 422, "protected branch")
+				return
+			}
+			own := s.st.BranchOwner(owner, name, branch)
+			if sub.Role != "maintainer" && own != "" && own != sub.Login {
+				writeErr(w, 403, "not branch owner")
+				return
+			}
+			if err := s.st.DeleteBranch(owner, name, branch); err != nil {
+				writeErr(w, 404, err.Error())
+				return
+			}
+			s.repoEvent(owner, name, "branch_deleted", map[string]any{"branch": branch, "actor": sub.Login})
+			w.WriteHeader(204)
+		}
+		return
+	}
+	writeErr(w, 404, "not found")
+}
+
+func (s *Server) hPulls(w http.ResponseWriter, r *http.Request, sub *Subaccount, owner, name string, rest []string) {
+	if len(rest) == 0 {
+		if r.Method == http.MethodGet {
+			prs, err := s.st.PRs(owner, name)
+			if err != nil {
+				writeErr(w, 404, err.Error())
+				return
+			}
+			state := r.URL.Query().Get("state")
+			var out []map[string]any
+			for _, p := range prs {
+				if state != "" && state != "all" && p.State != state {
+					continue
+				}
+				if lv := roleLevel(sub.Role); lv >= 20 && lv < 30 && p.Author != "" && p.Author != sub.Login && p.Author != "branch:"+sub.Login {
+					// developer sees own PRs
+					if s.st.BranchOwner(owner, name, p.Head) != sub.Login {
+						continue
+					}
+				}
+				out = append(out, prJSON(owner, name, p))
+			}
+			if out == nil {
+				out = []map[string]any{}
+			}
+			writeJSON(w, 200, out)
+			return
+		}
+		if r.Method == http.MethodPost {
+			if roleLevel(sub.Role) < 20 {
+				writeErr(w, 403, "developer role required")
+				return
+			}
+			var body struct {
+				Title string `json:"title"`
+				Body  string `json:"body"`
+				Head  string `json:"head"`
+				Base  string `json:"base"`
+				Draft bool   `json:"draft"`
+			}
+			if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&body); err != nil || body.Head == "" || body.Base == "" {
+				writeErr(w, 422, "head and base are required")
+				return
+			}
+			if body.Title == "" {
+				body.Title = body.Head
+			}
+			own := s.st.BranchOwner(owner, name, body.Head)
+			if sub.Role != "maintainer" && own != "" && own != sub.Login {
+				writeErr(w, 403, "developer may only open PRs from own branches")
+				return
+			}
+			pr, err := s.st.CreatePRAs(owner, name, NewPR{Head: body.Head, Base: body.Base, Title: body.Title, Body: body.Body, Draft: body.Draft}, sub.Login)
+			if err != nil {
+				writeErr(w, 422, err.Error())
+				return
+			}
+			s.repoEvent(owner, name, "pr_opened", map[string]any{"number": pr.Number, "title": pr.Title, "head": pr.Head, "base": pr.Base, "actor": sub.Login})
+			writeJSON(w, 201, prJSON(owner, name, pr))
+			return
+		}
+		writeErr(w, 405, "method not allowed")
+		return
+	}
+	n, err := strconv.Atoi(rest[0])
+	if err != nil {
+		writeErr(w, 404, "bad pr number")
+		return
+	}
+	if len(rest) == 1 {
+		switch r.Method {
+		case http.MethodGet:
+			prs, _ := s.st.PRs(owner, name)
+			for _, p := range prs {
+				if p.Number == n {
+					cm, _ := s.st.Comments(owner, name, n)
+					rv, _ := s.st.Reviews(owner, name, n)
+					out := prJSON(owner, name, p)
+					out["comments"] = cm
+					out["reviews"] = rv
+					writeJSON(w, 200, out)
+					return
+				}
+			}
+			writeErr(w, 404, "pr not found")
+		case http.MethodPatch:
+			if roleLevel(sub.Role) < 20 {
+				writeErr(w, 403, "developer role required")
+				return
+			}
+			var body struct {
+				Title string `json:"title"`
+				Body  string `json:"body"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			pr, err := s.st.UpdatePR(owner, name, n, body.Title, body.Body)
+			if err != nil {
+				writeErr(w, 404, err.Error())
+				return
+			}
+			s.repoEvent(owner, name, "pr_updated", map[string]any{"number": n, "title": pr.Title, "actor": sub.Login})
+			writeJSON(w, 200, prJSON(owner, name, pr))
+		}
+		return
+	}
+	sub2 := rest[1]
+	switch sub2 {
+	case "comments":
+		if r.Method == http.MethodGet {
+			cm, _ := s.st.Comments(owner, name, n)
+			if cm == nil {
+				cm = []Comment{}
+			}
+			writeJSON(w, 200, cm)
+			return
+		}
+		if r.Method == http.MethodPost {
+			if roleLevel(sub.Role) < 20 {
+				writeErr(w, 403, "developer role required")
+				return
+			}
+			var body struct {
+				Body string `json:"body"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			if body.Body == "" {
+				writeErr(w, 422, "body is required")
+				return
+			}
+			c, err := s.st.CommentPR(owner, name, n, body.Body)
+			if err != nil {
+				writeErr(w, 404, err.Error())
+				return
+			}
+			s.repoEvent(owner, name, "pr_commented", map[string]any{"number": n, "comment_id": c.ID, "body": c.Body, "actor": sub.Login})
+			writeJSON(w, 201, map[string]any{"id": c.ID, "body": c.Body})
+			return
+		}
+	case "reviews":
+		if r.Method == http.MethodGet {
+			rv, _ := s.st.Reviews(owner, name, n)
+			if rv == nil {
+				rv = []Review{}
+			}
+			writeJSON(w, 200, rv)
+			return
+		}
+		if r.Method == http.MethodPost {
+			if roleLevel(sub.Role) < 30 {
+				writeErr(w, 403, "maintainer role required for review")
+				return
+			}
+			var body struct {
+				Event string `json:"event"`
+				Body  string `json:"body"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			if body.Event == "" {
+				body.Event = "COMMENT"
+			}
+			ev := strings.ToLower(body.Event)
+			if err := s.st.ReviewPR(owner, name, n, ev, body.Body); err != nil {
+				writeErr(w, 404, err.Error())
+				return
+			}
+			s.repoEvent(owner, name, "pr_review_submitted", map[string]any{"number": n, "state": ev, "body": body.Body, "actor": sub.Login})
+			writeJSON(w, 200, map[string]any{"state": ev, "body": body.Body})
+			return
+		}
+	case "merge":
+		if r.Method != http.MethodPut && r.Method != http.MethodPost {
+			writeErr(w, 405, "method not allowed")
+			return
+		}
+		if roleLevel(sub.Role) < 30 {
+			writeErr(w, 403, "maintainer role required to merge")
+			return
+		}
+		var body struct {
+			MergeMethod string `json:"merge_method"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if body.MergeMethod == "" {
+			body.MergeMethod = "merge"
+		}
+		pr, err := s.st.MergePR(owner, name, n, body.MergeMethod)
+		if err != nil {
+			writeErr(w, 409, err.Error())
+			return
+		}
+		s.repoEvent(owner, name, "pr_merged", map[string]any{"number": n, "merged": true, "merge_sha": pr.MergeSHA, "base": pr.Base, "head": pr.Head, "actor": sub.Login})
+		writeJSON(w, 200, map[string]any{"merged": true, "sha": pr.MergeSHA, "message": "Pull Request successfully merged"})
+	case "close":
+		if r.Method != http.MethodPost && r.Method != http.MethodPatch {
+			writeErr(w, 405, "method not allowed")
+			return
+		}
+		if roleLevel(sub.Role) < 20 {
+			writeErr(w, 403, "developer role required")
+			return
+		}
+		pr, err := s.st.ClosePR(owner, name, n)
+		if err != nil {
+			writeErr(w, 409, err.Error())
+			return
+		}
+		s.repoEvent(owner, name, "pr_closed", map[string]any{"number": n, "merged": false, "actor": sub.Login})
+		writeJSON(w, 200, prJSON(owner, name, pr))
+	case "checks":
+		// checks summary = action runs for the PR head sha; local cache only
+		runs, _ := s.st.Runs(owner, name)
+		var out []map[string]any
+		for _, run := range runs {
+			if run.Ref == "refs/pull/"+strconv.Itoa(n)+"/head" || run.Ref == "pull/"+strconv.Itoa(n) {
+				out = append(out, map[string]any{"name": run.Workflow, "status": run.Status, "conclusion": run.Conclusion, "run_id": run.ID})
+			}
+		}
+		if out == nil {
+			out = []map[string]any{}
+		}
+		writeJSON(w, 200, out)
+	case "diff":
+		prs, _ := s.st.PRs(owner, name)
+		for _, p := range prs {
+			if p.Number == n {
+				out, err := gitOut(s.st.RepoDir(owner, name), "diff", p.Base+"..."+p.Head)
+				if err != nil {
+					writeErr(w, 500, err.Error())
+					return
+				}
+				w.Header().Set("Content-Type", "text/x-patch")
+				_, _ = io.WriteString(w, out)
+				return
+			}
+		}
+		writeErr(w, 404, "pr not found")
+	case "reopen":
+		if r.Method != http.MethodPost && r.Method != http.MethodPatch {
+			writeErr(w, 405, "method not allowed")
+			return
+		}
+		if roleLevel(sub.Role) < 20 {
+			writeErr(w, 403, "developer role required")
+			return
+		}
+		p, err := s.st.prGet(owner, name, n)
+		if err != nil {
+			writeErr(w, 404, err.Error())
+			return
+		}
+		if p.State == "closed" {
+			_, _ = s.st.DB.Exec(`UPDATE prs SET state='open', updated_at=? WHERE owner=? AND name=? AND number=?`, nowRFC(), owner, name, n)
+			p.State = "open"
+		}
+		s.repoEvent(owner, name, "pr_reopened", map[string]any{"number": n, "actor": sub.Login})
+		writeJSON(w, 200, prJSON(owner, name, p))
+	case "files", "commits":
+		writeJSON(w, 200, []any{})
+	default:
+		writeErr(w, 404, "not found: "+sub2)
+	}
+}
+
+func prJSON(owner, name string, p PR) map[string]any {
+	return map[string]any{
+		"number": p.Number, "title": p.Title, "body": p.Body, "state": p.State,
+		"draft": p.Draft, "mergeable": p.Mergeable,
+		"head": map[string]any{"ref": p.Head}, "base": map[string]any{"ref": p.Base},
+		"user":   map[string]any{"login": p.Author},
+		"merged": p.State == "merged", "merge_commit_sha": p.MergeSHA,
+		"comments": p.Comments,
+	}
+}
+
+func (s *Server) hIssues(w http.ResponseWriter, r *http.Request, sub *Subaccount, owner, name string, rest []string) {
+	if len(rest) == 0 {
+		if r.Method == http.MethodGet {
+			rows, _ := s.st.DB.Query(`SELECT number,title,body,state,author FROM issues WHERE owner=? AND name=? ORDER BY number`, owner, name)
+			defer rows.Close()
+			var out []map[string]any
+			for rows.Next() {
+				var n int
+				var title, body, state, author string
+				_ = rows.Scan(&n, &title, &body, &state, &author)
+				out = append(out, map[string]any{"number": n, "title": title, "body": body, "state": state, "user": map[string]any{"login": author}})
+			}
+			if out == nil {
+				out = []map[string]any{}
+			}
+			writeJSON(w, 200, out)
+			return
+		}
+		if r.Method == http.MethodPost {
+			if roleLevel(sub.Role) < 20 {
+				writeErr(w, 403, "developer role required")
+				return
+			}
+			var body struct {
+				Title string `json:"title"`
+				Body  string `json:"body"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Title == "" {
+				writeErr(w, 422, "title is required")
+				return
+			}
+			n, _ := s.st.nextCounter(owner, name, "issue")
+			_, err := s.st.DB.Exec(`INSERT INTO issues(owner,name,number,title,body,author,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)`,
+				owner, name, n, body.Title, body.Body, sub.Login, nowRFC(), nowRFC())
+			if err != nil {
+				writeErr(w, 500, err.Error())
+				return
+			}
+			s.repoEvent(owner, name, "issue_opened", map[string]any{"number": n, "title": body.Title, "actor": sub.Login})
+			writeJSON(w, 201, map[string]any{"number": n, "title": body.Title, "body": body.Body, "state": "open", "user": map[string]any{"login": sub.Login}})
+			return
+		}
+	}
+	n, _ := strconv.Atoi(rest[0])
+	if len(rest) == 1 && r.Method == http.MethodGet {
+		var title, body, state, author string
+		err := s.st.DB.QueryRow(`SELECT title,body,state,author FROM issues WHERE owner=? AND name=? AND number=?`, owner, name, n).Scan(&title, &body, &state, &author)
+		if err != nil {
+			writeErr(w, 404, "issue not found")
+			return
+		}
+		writeJSON(w, 200, map[string]any{"number": n, "title": title, "body": body, "state": state, "user": map[string]any{"login": author}})
+		return
+	}
+	if len(rest) == 1 && r.Method == http.MethodPatch {
+		var body struct {
+			State string `json:"state"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if body.State != "" {
+			_, _ = s.st.DB.Exec(`UPDATE issues SET state=?, updated_at=? WHERE owner=? AND name=? AND number=?`, body.State, nowRFC(), owner, name, n)
+		}
+		writeJSON(w, 200, map[string]any{"number": n, "state": body.State})
+		return
+	}
+	if len(rest) == 2 && rest[1] == "comments" {
+		if r.Method == http.MethodGet {
+			rows, _ := s.st.DB.Query(`SELECT id,author,body FROM issue_comments WHERE owner=? AND name=? AND issue_number=? ORDER BY id`, owner, name, n)
+			defer rows.Close()
+			var out []map[string]any
+			for rows.Next() {
+				var id int64
+				var author, body string
+				_ = rows.Scan(&id, &author, &body)
+				out = append(out, map[string]any{"id": id, "body": body, "user": map[string]any{"login": author}})
+			}
+			if out == nil {
+				out = []map[string]any{}
+			}
+			writeJSON(w, 200, out)
+			return
+		}
+		if r.Method == http.MethodPost {
+			if roleLevel(sub.Role) < 20 {
+				writeErr(w, 403, "developer role required")
+				return
+			}
+			var body struct {
+				Body string `json:"body"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			_, _ = s.st.DB.Exec(`INSERT INTO issue_comments(owner,name,issue_number,author,body,created_at) VALUES(?,?,?,?,?,?)`, owner, name, n, sub.Login, body.Body, nowRFC())
+			writeJSON(w, 201, map[string]any{"body": body.Body, "user": map[string]any{"login": sub.Login}})
+			return
+		}
+	}
+	writeErr(w, 404, "not found")
+}
+
+func (s *Server) hActions(w http.ResponseWriter, r *http.Request, sub *Subaccount, owner, name string, rest []string) {
+	if len(rest) == 0 {
+		writeErr(w, 404, "not found")
+		return
+	}
+	switch rest[0] {
+	case "runs":
+		if len(rest) == 1 && r.Method == http.MethodGet {
+			runs, err := s.st.Runs(owner, name)
+			if err != nil {
+				writeErr(w, 404, err.Error())
+				return
+			}
+			var out []map[string]any
+			for _, run := range runs {
+				out = append(out, runJSON(run))
+			}
+			if out == nil {
+				out = []map[string]any{}
+			}
+			writeJSON(w, 200, map[string]any{"total_count": len(out), "workflow_runs": out})
+			return
+		}
+		if len(rest) >= 2 {
+			id, err := strconv.ParseInt(rest[1], 10, 64)
+			if err != nil {
+				writeErr(w, 404, "bad run id")
+				return
+			}
+			if len(rest) == 2 && r.Method == http.MethodGet {
+				runs, _ := s.st.Runs(owner, name)
+				for _, run := range runs {
+					if run.ID == id {
+						out := runJSON(run)
+						rows, _ := s.st.DB.Query(`SELECT id,name,status,conclusion,runner_name,steps_json FROM action_jobs WHERE run_id=?`, id)
+						var jobs []map[string]any
+						for rows.Next() {
+							var jid int64
+							var jn, js, jc, rn, st string
+							_ = rows.Scan(&jid, &jn, &js, &jc, &rn, &st)
+							jobs = append(jobs, map[string]any{"id": jid, "name": jn, "status": js, "conclusion": jc, "runner_name": rn})
+						}
+						rows.Close()
+						out["jobs"] = jobs
+						writeJSON(w, 200, out)
+						return
+					}
+				}
+				writeErr(w, 404, "run not found")
+				return
+			}
+			if len(rest) == 3 && rest[2] == "cancel" && r.Method == http.MethodPost {
+				if roleLevel(sub.Role) < 20 {
+					writeErr(w, 403, "developer role required")
+					return
+				}
+				if err := s.st.CancelRun(owner, name, id); err != nil {
+					writeErr(w, 404, err.Error())
+					return
+				}
+				writeJSON(w, 202, map[string]any{"ok": true})
+				return
+			}
+			if len(rest) == 3 && rest[2] == "logs" && r.Method == http.MethodGet {
+				s.serveRunLogs(w, r, owner, name, id)
+				return
+			}
+			if len(rest) == 3 && rest[2] == "rerun" && r.Method == http.MethodPost {
+				if roleLevel(sub.Role) < 20 {
+					writeErr(w, 403, "developer role required")
+					return
+				}
+				runs, _ := s.st.Runs(owner, name)
+				for _, run := range runs {
+					if run.ID == id {
+						_, _ = s.st.DB.Exec(`UPDATE action_runs SET status='queued', conclusion='', sync_state='pending_dispatch', attempt=attempt+1 WHERE id=?`, id)
+						_, _ = s.st.DB.Exec(`INSERT INTO outbox(kind,payload_json,created_at) VALUES('dispatch',?,?)`,
+							fmt.Sprintf(`{"run_id":%d,"owner":%q,"name":%q,"workflow":%q,"ref":%q}`, id, owner, name, run.Workflow, run.Ref), nowRFC())
+						writeJSON(w, 201, map[string]any{"ok": true})
+						return
+					}
+				}
+				writeErr(w, 404, "run not found")
+				return
+			}
+		}
+	case "workflows":
+		if len(rest) == 1 && r.Method == http.MethodGet {
+			// list workflow files from the default branch
+			repo, err := s.st.Repo2(owner, name)
+			if err != nil {
+				writeErr(w, 404, err.Error())
+				return
+			}
+			dir := s.st.RepoDir(owner, name)
+			out, _ := gitOut(dir, "ls-tree", "--name-only", repo.DefaultBranch, ".github/workflows")
+			var wfs []map[string]any
+			for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
+				line = strings.TrimSpace(line)
+				if line == "" {
+					continue
+				}
+				wfs = append(wfs, map[string]any{"id": line, "name": strings.TrimSuffix(line, ".yml"), "path": ".github/workflows/" + line})
+			}
+			if wfs == nil {
+				wfs = []map[string]any{}
+			}
+			writeJSON(w, 200, map[string]any{"total_count": len(wfs), "workflows": wfs})
+			return
+		}
+		if len(rest) >= 2 && rest[len(rest)-1] == "dispatches" && r.Method == http.MethodPost {
+			if roleLevel(sub.Role) < 20 {
+				writeErr(w, 403, "developer role required")
+				return
+			}
+			wf := rest[1]
+			var body struct {
+				Ref    string            `json:"ref"`
+				Inputs map[string]string `json:"inputs"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			if body.Ref == "" {
+				repo, _ := s.st.Repo2(owner, name)
+				body.Ref = repo.DefaultBranch
+			}
+			run, err := s.st.TriggerRunAs(owner, name, wf, body.Ref, body.Inputs, sub.Login)
+			if err != nil {
+				writeErr(w, 422, err.Error())
+				return
+			}
+			s.repoEvent(owner, name, "action_run_queued", map[string]any{"run_id": run.ID, "workflow": wf, "ref": body.Ref, "actor": sub.Login})
+			writeJSON(w, 201, map[string]any{"run_id": run.ID, "status": "queued"})
+			return
+		}
+	case "dispatch":
+		if r.Method == http.MethodPost {
+			if roleLevel(sub.Role) < 20 {
+				writeErr(w, 403, "developer role required")
+				return
+			}
+			var body struct {
+				EventType     string            `json:"event_type"`
+				ClientPayload map[string]string `json:"client_payload"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			run, err := s.st.TriggerRunAs(owner, name, body.EventType, "main", body.ClientPayload, sub.Login)
+			if err != nil {
+				writeErr(w, 422, err.Error())
+				return
+			}
+			writeJSON(w, 201, map[string]any{"run_id": run.ID})
+			return
+		}
+	}
+	writeErr(w, 404, "not found")
+}
+
+func runJSON(r ActionRun) map[string]any {
+	return map[string]any{
+		"id": r.ID, "run_id": r.ID, "name": r.Workflow, "workflow": r.Workflow, "head_branch": strings.TrimPrefix(r.Ref, "refs/heads/"),
+		"status": r.Status, "conclusion": r.Conclusion, "html_url": r.URL, "duration_s": r.DurationS,
+		"display_title": r.Workflow + " (" + r.Ref + ")",
+	}
+}
+
+func (s *Server) serveRunLogs(w http.ResponseWriter, r *http.Request, owner, name string, runID int64) {
+	rows, err := s.st.DB.Query(`SELECT l.job_id,l.path,j.name FROM action_logs l LEFT JOIN action_jobs j ON j.id=l.job_id WHERE l.run_id=?`, runID)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var jobID int64
+		var p, jn string
+		_ = rows.Scan(&jobID, &p, &jn)
+		data, err := os.ReadFile(p)
+		if err != nil {
+			continue
+		}
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		w.Header().Set("X-Log-Source", "local-cache")
+		fmt.Fprintf(w, "=== job %s ===\n%s", jn, data)
+		return
+	}
+	writeErr(w, 404, "no cached logs for this run yet (sync pending)")
+}
+
+func (s *Server) hSearch(w http.ResponseWriter, r *http.Request, sub *Subaccount, kind string) {
+	q := strings.ToLower(r.URL.Query().Get("q"))
+	if kind != "repositories" {
+		writeJSON(w, 200, map[string]any{"total_count": 0, "items": []any{}})
+		return
+	}
+	rows, _ := s.st.DB.Query(`SELECT owner,name,default_branch,description FROM repos ORDER BY owner,name`)
+	defer rows.Close()
+	var items []map[string]any
+	for rows.Next() {
+		var owner, name, db, desc string
+		_ = rows.Scan(&owner, &name, &db, &desc)
+		full := owner + "/" + name
+		if q != "" && !strings.Contains(strings.ToLower(full+" "+desc), q) {
+			continue
+		}
+		items = append(items, map[string]any{"full_name": full, "name": name, "owner": map[string]any{"login": owner}, "description": desc, "default_branch": db})
+	}
+	if items == nil {
+		items = []map[string]any{}
+	}
+	writeJSON(w, 200, map[string]any{"total_count": len(items), "items": items})
+}
+
+// --- admin API (operator only) ---
+
+func (s *Server) admin(w http.ResponseWriter, r *http.Request) {
+	if s.adminToken != "" && r.Header.Get("X-Admin-Token") != s.adminToken && r.URL.Query().Get("admin_token") != s.adminToken {
+		writeErr(w, 401, "admin token required")
+		return
+	}
+	p := strings.TrimPrefix(r.URL.Path, "/admin")
+	switch {
+	case p == "/accounts" && r.Method == http.MethodPost:
+		var b struct {
+			Name        string `json:"name"`
+			GithubToken string `json:"github_token"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&b)
+		if b.Name == "" {
+			writeErr(w, 422, "name required")
+			return
+		}
+		if err := s.st.CreateAccount(b.Name, b.GithubToken); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+		writeJSON(w, 201, map[string]any{"ok": true})
+	case p == "/subaccounts":
+		switch r.Method {
+		case http.MethodGet:
+			subs, _ := s.st.ListSubaccounts(r.URL.Query().Get("account"))
+			writeJSON(w, 200, subs)
+		case http.MethodPost:
+			var b struct {
+				Account string `json:"account"`
+				Login   string `json:"login"`
+				Role    string `json:"role"`
+				Scope   string `json:"scope"`
+				Token   string `json:"token"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&b)
+			if b.Account == "" || b.Login == "" || b.Role == "" {
+				writeErr(w, 422, "account, login, role required")
+				return
+			}
+			_ = s.st.CreateAccount(b.Account, "")
+			if err := s.st.CreateSubaccount(b.Account, b.Login, b.Role, b.Scope, b.Token); err != nil {
+				writeErr(w, 409, err.Error())
+				return
+			}
+			sub, _ := s.st.SubaccountByTokenOrLogin(b.Login)
+			writeJSON(w, 201, sub)
+		}
+	case p == "/repos" && r.Method == http.MethodPost:
+		var b struct {
+			Owner         string   `json:"owner"`
+			Name          string   `json:"name"`
+			DefaultBranch string   `json:"default_branch"`
+			Description   string   `json:"description"`
+			Source        string   `json:"source"`
+			Protected     []string `json:"protected"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&b)
+		if b.Owner == "" || b.Name == "" {
+			writeErr(w, 422, "owner and name required")
+			return
+		}
+		if b.DefaultBranch == "" {
+			b.DefaultBranch = "main"
+		}
+		if err := s.st.SeedSource(b.Owner, b.Name, b.DefaultBranch, b.Description, b.Source, b.Protected...); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+		// make sure a default admin subaccount can access? no: only explicit subaccounts.
+		writeJSON(w, 201, map[string]any{"ok": true, "repo": b.Owner + "/" + b.Name})
+	case p == "/whitelist":
+		switch r.Method {
+		case http.MethodGet:
+			wl, _ := s.st.ListWhitelist()
+			writeJSON(w, 200, wl)
+		case http.MethodPost:
+			var b struct {
+				Kind  string `json:"kind"`
+				Value string `json:"value"`
+				Org   string `json:"org"`
+				Repo  string `json:"repo"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&b)
+			if b.Kind == "" {
+				b.Kind = WhiteOrg
+			}
+			if b.Value == "" {
+				if b.Kind == WhiteOrg {
+					b.Value = b.Org
+				} else {
+					b.Value = b.Repo
+				}
+			}
+			if err := s.st.AddWhitelist(b.Kind, b.Value); err != nil {
+				writeErr(w, 422, err.Error())
+				return
+			}
+			wl, _ := s.st.ListWhitelist()
+			writeJSON(w, 201, wl)
+		case http.MethodDelete:
+			kind := r.URL.Query().Get("kind")
+			if kind == "" {
+				kind = WhiteOrg
+			}
+			val := r.URL.Query().Get("value")
+			if val == "" {
+				val = r.URL.Query().Get("org")
+			}
+			if val == "" {
+				val = r.URL.Query().Get("repo")
+			}
+			if err := s.st.RemoveWhitelist(kind, val); err != nil {
+				writeErr(w, 422, err.Error())
+				return
+			}
+			wl, _ := s.st.ListWhitelist()
+			writeJSON(w, 200, wl)
+		default:
+			writeErr(w, 405, "method not allowed")
+		}
+	case p == "/repos" && r.Method == http.MethodDelete:
+		owner, name := r.URL.Query().Get("owner"), r.URL.Query().Get("name")
+		if owner == "" || name == "" {
+			writeErr(w, 422, "owner and name required")
+			return
+		}
+		if _, err := s.st.Repo2(owner, name); err != nil {
+			writeErr(w, 404, err.Error())
+			return
+		}
+		_ = os.RemoveAll(s.st.RepoDir(owner, name))
+		_, _ = s.st.DB.Exec(`DELETE FROM repos WHERE owner=? AND name=?`, owner, name)
+		_, _ = s.st.DB.Exec(`DELETE FROM prs WHERE owner=? AND name=?`, owner, name)
+		_, _ = s.st.DB.Exec(`DELETE FROM issues WHERE owner=? AND name=?`, owner, name)
+		s.st.emitEvent("github.repo", "github.repo/"+owner+"/"+name, "repo_deleted", map[string]any{})
+		writeJSON(w, 200, map[string]any{"ok": true})
+	case p == "/events" && r.Method == http.MethodGet:
+		var since int64
+		if v := r.URL.Query().Get("since"); v != "" {
+			since, _ = strconv.ParseInt(v, 10, 64)
+		}
+		evs, maxSeq, _ := s.st.Events(since, r.URL.Query().Get("resource_id"), 500)
+		writeJSON(w, 200, map[string]any{"events": evs, "max_seq": maxSeq})
+	case p == "/hook/pre-receive" && r.Method == http.MethodPost:
+		var b struct {
+			Owner  string `json:"owner"`
+			Name   string `json:"name"`
+			Ref    string `json:"ref"`
+			OldSHA string `json:"old"`
+			NewSHA string `json:"new"`
+			Login  string `json:"login"`
+			Role   string `json:"role"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&b)
+		// whitelist policy: non-whitelisted repos can only be read (watcher/tourist)
+		eff := b.Role
+		if roleLevel(eff) >= 20 && !s.st.RepoWhitelisted(b.Owner, b.Name) {
+			eff = "watcher"
+		}
+		// protect branches: refuse pushing to protected branches directly
+		branch := strings.TrimPrefix(b.Ref, "refs/heads/")
+		if s.st.repoProtected(b.Owner, b.Name)[branch] != nil {
+			writeJSON(w, 200, map[string]any{"ok": false, "reason": "protected branch " + branch + " cannot be pushed directly; open a PR"})
+			return
+		}
+		if roleLevel(eff) < 20 {
+			writeJSON(w, 200, map[string]any{"ok": false, "reason": "watcher/tourist is read-only on this repo (not whitelisted and not created via proxy)"})
+			return
+		}
+		s.st.emitEvent("github.repo", "github.repo/"+b.Owner+"/"+b.Name, "branch_pushed",
+			map[string]any{"branch": branch, "after_sha": b.NewSHA, "before_sha": b.OldSHA, "actor": b.Login})
+		writeJSON(w, 200, map[string]any{"ok": true})
+	default:
+		writeErr(w, 404, "not found")
+	}
+}
+
+func (s *Store) SubaccountByTokenOrLogin(login string) (*Subaccount, error) {
+	var a Subaccount
+	var dis int
+	err := s.DB.QueryRow(`SELECT id,account,login,role,scope,token,disabled FROM subaccounts WHERE login=?`, login).
+		Scan(&a.ID, &a.Account, &a.Login, &a.Role, &a.Scope, &a.Token, &dis)
+	if err != nil {
+		return nil, err
+	}
+	return &a, nil
+}
+
+// --- Git Smart HTTP via git http-backend ---
+
+func (s *Server) gitHTTP(w http.ResponseWriter, r *http.Request) {
+	// path: /<owner>/<repo>.git/<rest>
+	path := strings.TrimPrefix(r.URL.Path, "/")
+	idx := strings.Index(path, ".git/")
+	if idx < 0 {
+		if strings.HasSuffix(path, ".git") {
+			idx = len(path) - 4
+		} else {
+			writeErr(w, 404, "not found")
+			return
+		}
+	}
+	repoPath := path[:idx] // owner/repo
+	rest := path[idx:]     // .git/...
+	parts := strings.SplitN(repoPath, "/", 2)
+	if len(parts) != 2 {
+		writeErr(w, 404, "not found")
+		return
+	}
+	owner, name := parts[0], parts[1]
+	if _, err := s.st.Repo2(owner, name); err != nil {
+		writeErr(w, 404, "repository not found")
+		return
+	}
+	sub, err := s.authGit(r)
+	receive := strings.HasSuffix(rest, "git-receive-pack") || strings.HasSuffix(rest, "git-receive-pack/")
+	if err != nil {
+		// anonymous "tourist": read-only Git access (clone/fetch: info/refs + git-upload-pack)
+		if !receive {
+			sub = &Subaccount{Login: "anonymous", Role: "tourist"}
+		} else {
+			w.Header().Set("WWW-Authenticate", `Basic realm="lgh"`)
+			writeErr(w, 401, "authentication required for push (username ignored, password=subaccount token)")
+			return
+		}
+	}
+	sub = s.repoSub(sub, owner, name)
+	// receive-pack requires developer+
+	if receive {
+		if roleLevel(sub.Role) < 20 {
+			writeErr(w, 403, "read-only role (watcher/tourist) cannot push")
+			return
+		}
+	}
+	// Pre-receive hook calls back into the proxy with the pushing identity.
+	hookEnv := map[string]string{"GH_PROXY_HOOK_URL": s.host + "/admin/hook/pre-receive", "GH_PROXY_HOOK_TOKEN": s.adminToken, "GH_PROXY_USER": sub.Login, "GH_PROXY_ROLE": sub.Role}
+	h := &cgi.Handler{
+		Path: gitHTTPBackendPath(),
+		Env: []string{
+			"GIT_PROJECT_ROOT=" + filepath.Join(s.st.Dir, "repos"),
+			"GIT_HTTP_EXPORT_ALL=1",
+			"REMOTE_USER=" + sub.Login,
+			"REMOTE_ADDR=127.0.0.1",
+		},
+		Args: []string{"http-backend"},
+	}
+	for k, v := range hookEnv {
+		h.Env = append(h.Env, k+"="+v)
+		_ = os.Setenv(k, v)
+	}
+	h.ServeHTTP(w, r)
+}
+
+func (s *Server) authGit(r *http.Request) (*Subaccount, error) {
+	if u, p, ok := r.BasicAuth(); ok && p != "" {
+		_ = u
+		return s.st.SubaccountByToken(p)
+	}
+	return s.auth(r)
+}
+
+func gitHTTPBackendPath() string {
+	for _, p := range []string{"/usr/lib/git-core/git-http-backend", "/usr/libexec/git-core/git-http-backend", "/usr/bin/git-http-backend"} {
+		if _, err := os.Stat(p); err == nil {
+			return p
+		}
+	}
+	return "git-http-backend"
+}
+
+var _ = slog.Info
+var _ = time.Now
+
+func cfgToken(r *http.Request) string {
+	a := r.Header.Get("Authorization")
+	if strings.HasPrefix(strings.ToLower(a), "token ") {
+		return strings.TrimSpace(a[6:])
+	}
+	if strings.HasPrefix(strings.ToLower(a), "bearer ") {
+		return strings.TrimSpace(a[7:])
+	}
+	return ""
+}
