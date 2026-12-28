@@ -193,6 +193,7 @@ func (w *Worker) Run(ctx context.Context) {
 			w.RequeueAwaitingRuns()
 			w.drainOutbox(ctx)
 			if w.token != "" && time.Since(lastPoll) >= w.poll {
+				w.discoverUpstreamRuns(ctx)
 				w.syncRuns(ctx)
 				lastPoll = time.Now()
 			}
@@ -674,4 +675,130 @@ func (w *Worker) RequeueAwaitingRuns() {
 func urlQuery(s string) string {
 	r := strings.NewReplacer(" ", "+", "&", "%26", "#", "%23", "?", "%3F", "%", "%25")
 	return r.Replace(s)
+}
+
+// discoverUpstreamRuns polls GitHub for runs that were not created by the
+// proxy (push, pull_request, schedule, workflow_dispatch performed elsewhere)
+// and ingests them as local runs mapped to their upstream id. Discovery is
+// incremental per repo using sync_cursors key "runs:<owner>/<name>" and runs
+// for repos that have an upstream GitHub counterpart configured.
+func (w *Worker) discoverUpstreamRuns(ctx context.Context) {
+	rows, err := w.st.DB.Query(`SELECT owner,name,COALESCE(upstream_url,'') FROM repos
+		WHERE source='local' AND upstream_url<>''`)
+	if err != nil {
+		return
+	}
+	type repoRow struct{ owner, name, upstream string }
+	var repos []repoRow
+	for rows.Next() {
+		var r repoRow
+		if rows.Scan(&r.owner, &r.name, &r.upstream) == nil {
+			repos = append(repos, r)
+		}
+	}
+	rows.Close()
+	for _, rp := range repos {
+		tok := w.accountToken(rp.owner)
+		if tok == "" {
+			continue
+		}
+		w.discoverRepoRuns(ctx, tok, rp.owner, rp.name)
+	}
+}
+
+func (w *Worker) discoverRepoRuns(ctx context.Context, tok, owner, name string) {
+	cursorKey := "runs:" + owner + "/" + name
+	var cursor string
+	_ = w.st.DB.QueryRow(`SELECT cursor FROM sync_cursors WHERE key=?`, cursorKey).Scan(&cursor)
+	url := fmt.Sprintf("%s/repos/%s/%s/actions/runs?per_page=50", w.apiBase, owner, name)
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	w.setGH(req, tok)
+	resp, err := w.client.Do(req)
+	if err != nil {
+		return
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 300 {
+		return
+	}
+	var out struct {
+		WorkflowRuns []struct {
+			ID         int64  `json:"id"`
+			Name       string `json:"name"`
+			Path       string `json:"path"`
+			HeadBranch string `json:"head_branch"`
+			HeadSHA    string `json:"head_sha"`
+			Event      string `json:"event"`
+			Status     string `json:"status"`
+			Conclusion string `json:"conclusion"`
+			HTMLURL    string `json:"html_url"`
+			CreatedAt  string `json:"created_at"`
+			RunAttempt int    `json:"run_attempt"`
+			RunNumber  int    `json:"run_number"`
+		} `json:"workflow_runs"`
+	}
+	if json.NewDecoder(resp.Body).Decode(&out) != nil {
+		return
+	}
+	// Process oldest -> newest so local ids follow GitHub creation order.
+	// Note: `cursor` is only advanced after the whole batch (comparing against
+	// the previous cursor), otherwise newer items would hide older ones.
+	prevCursor := cursor
+	maxCreated := cursor
+	for i := len(out.WorkflowRuns) - 1; i >= 0; i-- {
+		ur := out.WorkflowRuns[i]
+		if ur.ID == 0 {
+			continue
+		}
+		if prevCursor != "" && ur.CreatedAt <= prevCursor {
+			continue
+		}
+		if ur.CreatedAt > maxCreated {
+			maxCreated = ur.CreatedAt
+		}
+		// Already mapped to a local run? Just refresh it.
+		var localID int64
+		_ = w.st.DB.QueryRow(`SELECT local_run_id FROM run_id_map WHERE upstream_run_id=?`, ur.ID).Scan(&localID)
+		if localID == 0 {
+			// A local run dispatched by us might not have been matched yet.
+			var pending int64
+			_ = w.st.DB.QueryRow(`SELECT id FROM action_runs WHERE owner=? AND name=? AND upstream_run_id=0 AND sync_state='dispatched' AND workflow=? ORDER BY id LIMIT 1`,
+				owner, name, ur.Path).Scan(&pending)
+			if pending != 0 && pending > 0 {
+				w.st.MapRun(pending, ur.ID, ur.HTMLURL, "discovery", 1)
+				localID = pending
+			} else {
+				wf := strings.TrimPrefix(ur.Path, ".github/workflows/")
+				if wf == "" {
+					wf = ur.Name
+				}
+				res, e := w.st.DB.Exec(`INSERT INTO action_runs(owner,name,workflow,ref,head_sha,status,conclusion,url,actor,created_at,sync_state,attempt,upstream_run_id,started_at)
+					VALUES(?,?,?,?,?,?,?,?,?,?, 'synced',?,?,?)`,
+					owner, name, wf, ur.HeadBranch, ur.HeadSHA, ur.Status, ur.Conclusion, ur.HTMLURL, "github:"+ur.Event, ur.CreatedAt, ur.RunAttempt, ur.ID, ur.CreatedAt)
+				if e != nil {
+					continue
+				}
+				localID, _ = res.LastInsertId()
+				w.st.DB.Exec(`INSERT INTO run_id_map(local_run_id,upstream_run_id,upstream_url,attempt,matched_by,created_at) VALUES(?,?,?,?, 'discovery', ?)
+					ON CONFLICT(local_run_id,upstream_run_id,attempt) DO NOTHING`, localID, ur.ID, ur.HTMLURL, ur.RunAttempt, nowRFC())
+				w.st.emitEvent("github.repo", "github.repo/"+owner+"/"+name, "action_run_discovered",
+					map[string]any{"run_id": localID, "upstream_run_id": ur.ID, "event": ur.Event, "workflow": wf})
+			}
+		}
+		if localID != 0 && ur.Status != "completed" {
+			w.fetchRun(ctx, tok, owner, name, localID, ur.ID)
+		} else if localID != 0 {
+			// completed: make sure jobs/logs are cached once
+			var hasLogs int
+			_ = w.st.DB.QueryRow(`SELECT COUNT(*) FROM action_logs WHERE run_id=?`, localID).Scan(&hasLogs)
+			if hasLogs == 0 {
+				w.fetchRun(ctx, tok, owner, name, localID, ur.ID)
+			}
+		}
+	}
+	cursor = maxCreated
+	if cursor != "" {
+		_, _ = w.st.DB.Exec(`INSERT INTO sync_cursors(key,cursor,last_synced_at) VALUES(?,?,?)
+			ON CONFLICT(key) DO UPDATE SET cursor=excluded.cursor, last_synced_at=excluded.last_synced_at`, cursorKey, cursor, nowRFC())
+	}
 }

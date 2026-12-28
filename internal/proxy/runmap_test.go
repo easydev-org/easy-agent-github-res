@@ -60,13 +60,13 @@ func TestRunIDMapping(t *testing.T) {
 		t.Fatal("run_id_map row missing")
 	}
 
-	// lookup by upstream GitHub run id resolves to the local run
-	code, out = e.api(maint, "GET", "/repos/acme/demo/actions/runs/900", nil)
-	if code != 200 {
-		t.Fatalf("view by upstream id: %d %v", code, out)
+	// GitHub run ids are NOT accepted by the API: only local proxy ids work.
+	if code, _ := e.api(maint, "GET", "/repos/acme/demo/actions/runs/900", nil); code != 404 {
+		t.Fatalf("view by upstream id = %d, want 404 (local ids only)", code)
 	}
-	if int64(out["id"].(float64)) != localID || out["resolved_from_upstream"] != true {
-		t.Fatalf("view by upstream id returned %v", out)
+	code, out = e.api(maint, "GET", "/repos/acme/demo/actions/runs/"+itoa(localID), nil)
+	if code != 200 {
+		t.Fatalf("view by local id: %d %v", code, out)
 	}
 	if int64(out["upstream_run_id"].(float64)) != 900 {
 		t.Fatalf("upstream_run_id in view = %v", out["upstream_run_id"])
@@ -101,8 +101,60 @@ func TestRunIDMapping(t *testing.T) {
 	if len(maps) != 2 {
 		t.Fatalf("expected 2 historical mappings, got %v", maps)
 	}
-	// upstream id resolves to local run; old and new both
+	// internal mapping helper still resolves upstream -> local for worker use
 	if lid, up2, ok := e.st.ResolveRun("acme", "demo", 901); !ok || lid != localID || !up2 {
 		t.Fatalf("ResolveRun(901) = %d %v %v", lid, up2, ok)
+	}
+}
+
+// TestDiscoverUpstreamRuns verifies that runs triggered directly on GitHub
+// (push/PR/schedule) are discovered and ingested into the local cache.
+func TestDiscoverUpstreamRuns(t *testing.T) {
+	e := newTestEnv(t)
+	maint := e.subaccount("acme", "alice", "maintainer")
+	e.api(maint, "POST", "/orgs/acme/repos", map[string]any{"name": "demo", "default_branch": "main"})
+	e.adminReq("POST", "/upstream", map[string]any{"owner": "acme", "name": "demo", "url": "https://github.com/acme/demo"})
+	gh := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/acme/demo/actions/runs":
+			writeJSON(w, 200, map[string]any{"workflow_runs": []map[string]any{
+				{"id": 501, "name": "CI", "path": ".github/workflows/ci.yml", "head_branch": "main", "head_sha": "abc", "event": "push",
+					"status": "completed", "conclusion": "success", "html_url": "https://github.com/acme/demo/actions/runs/501",
+					"created_at": "2026-01-02T00:00:00Z", "run_attempt": 1},
+				{"id": 502, "name": "CI", "path": ".github/workflows/ci.yml", "head_branch": "main", "head_sha": "def", "event": "push",
+					"status": "in_progress", "conclusion": "", "html_url": "https://github.com/acme/demo/actions/runs/502",
+					"created_at": "2026-01-02T00:01:00Z", "run_attempt": 1},
+			}})
+		case "/repos/acme/demo/actions/runs/501":
+			writeJSON(w, 200, map[string]any{"status": "completed", "conclusion": "success", "html_url": "https://github.com/acme/demo/actions/runs/501",
+				"run_started_at": "2026-01-02T00:00:00Z", "updated_at": "2026-01-02T00:01:00Z"})
+		case "/repos/acme/demo/actions/runs/502":
+			writeJSON(w, 200, map[string]any{"status": "in_progress", "conclusion": "", "html_url": "https://github.com/acme/demo/actions/runs/502",
+				"run_started_at": "2026-01-02T00:01:00Z", "updated_at": "2026-01-02T00:02:00Z"})
+		default:
+			writeJSON(w, 200, map[string]any{"jobs": []any{}})
+		}
+	}))
+	defer gh.Close()
+	w := NewWorker(e.st, WorkerOptions{Token: "ghp", APIBase: gh.URL})
+	w.discoverUpstreamRuns(t.Context())
+	// both runs ingested with local ids, mapped to upstream ids
+	code, out := e.api(maint, "GET", "/repos/acme/demo/actions/runs", nil)
+	if code != 200 {
+		t.Fatalf("list: %d", code)
+	}
+	runs := out["workflow_runs"].([]any)
+	if len(runs) != 2 {
+		t.Fatalf("discovered runs = %v", runs)
+	}
+	// local ids are 1 and 2, upstream 501/502; API by upstream id must 404
+	if code, _ := e.api(maint, "GET", "/repos/acme/demo/actions/runs/501", nil); code != 404 {
+		t.Fatalf("upstream id accepted by API: %d", code)
+	}
+	// discovery is incremental: second call with same payload does not duplicate
+	w.discoverUpstreamRuns(t.Context())
+	_, out = e.api(maint, "GET", "/repos/acme/demo/actions/runs", nil)
+	if n := len(out["workflow_runs"].([]any)); n != 2 {
+		t.Fatalf("after second discovery: %d runs, want 2", n)
 	}
 }
