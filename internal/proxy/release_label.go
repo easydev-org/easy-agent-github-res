@@ -831,3 +831,19 @@ func (s *Store) RepoFlags(owner, name string) (issues, wiki, projects bool) {
 	_ = s.DB.QueryRow(`SELECT has_issues,has_wiki,has_projects FROM repos WHERE owner=? AND name=?`, owner, name).Scan(&a, &b, &c)
 	return a != 0, b != 0, c != 0
 }
+
+// DeleteIssue removes an issue and its comments/labels.
+func (s *Store) DeleteIssue(owner, name string, number int, actor string) error {
+	if err := s.checkWritable(owner, name); err != nil {
+		return err
+	}
+	var n int
+	if err := s.DB.QueryRow(`SELECT COUNT(*) FROM issues WHERE owner=? AND name=? AND number=?`, owner, name, number).Scan(&n); err != nil || n == 0 {
+		return fmt.Errorf("issue #%d not found", number)
+	}
+	_, _ = s.DB.Exec(`DELETE FROM issue_comments WHERE owner=? AND name=? AND issue_number=?`, owner, name, number)
+	_, _ = s.DB.Exec(`DELETE FROM issue_labels WHERE owner=? AND name=? AND issue_number=?`, owner, name, number)
+	_, err := s.DB.Exec(`DELETE FROM issues WHERE owner=? AND name=? AND number=?`, owner, name, number)
+	s.emitEvent("github.repo", "github.repo/"+owner+"/"+name, "issue_deleted", map[string]any{"number": number, "actor": actor})
+	return err
+}

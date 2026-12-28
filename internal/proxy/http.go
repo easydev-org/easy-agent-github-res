@@ -963,6 +963,18 @@ func (s *Server) hIssues(w http.ResponseWriter, r *http.Request, sub *Subaccount
 		writeJSON(w, 200, map[string]any{"number": n, "title": title, "body": body, "state": state, "user": map[string]any{"login": author}})
 		return
 	}
+	if len(rest) == 1 && r.Method == http.MethodDelete {
+		if roleLevel(sub.Role) < 20 {
+			writeErr(w, 403, "developer role required")
+			return
+		}
+		if err := s.st.DeleteIssue(owner, name, n, sub.Login); err != nil {
+			writeErr(w, 404, err.Error())
+			return
+		}
+		w.WriteHeader(204)
+		return
+	}
 	if len(rest) == 1 && r.Method == http.MethodPatch {
 		if roleLevel(sub.Role) < 20 {
 			writeErr(w, 403, "developer role required")

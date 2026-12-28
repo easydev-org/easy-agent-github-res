@@ -223,27 +223,38 @@ func parseGQLSelections(q string) (map[string]*selection, *selection) {
 				}
 				continue
 			}
-			// skip field arguments
-			if peek().kind == "punct" && peek().val == "(" {
-				depth := 0
-				for pos < len(toks) {
-					x := next()
-					if x.kind == "punct" && x.val == "(" {
-						depth++
-					} else if x.kind == "punct" && x.val == ")" {
-						depth--
-						if depth == 0 {
-							break
-						}
-					}
-				}
-			}
 			name := t.val
-			// alias: response keys use the alias (e.g. "l000: label(...)")
+			// alias: response keys use the alias (e.g. "assigned: issues(...)")
 			if peek().kind == "punct" && peek().val == ":" {
 				next()
 				if peek().kind == "ident" {
 					next() // consume real field name; keep alias as response key
+				}
+			}
+			// skip field arguments, including nested input objects and lists
+			if peek().kind == "punct" && peek().val == "(" {
+				paren, brace, bracket := 0, 0, 0
+				for pos < len(toks) {
+					x := next()
+					if x.kind == "punct" {
+						switch x.val {
+						case "(":
+							paren++
+						case ")":
+							paren--
+						case "{":
+							brace++
+						case "}":
+							brace--
+						case "[":
+							bracket++
+						case "]":
+							bracket--
+						}
+					}
+					if paren == 0 && brace == 0 && bracket == 0 {
+						break
+					}
 				}
 			}
 			child := &selection{fields: map[string]*selection{}}
@@ -265,6 +276,10 @@ func parseGQLSelections(q string) (map[string]*selection, *selection) {
 				_ = parseSet()
 			}
 		case t.kind == "ident" && t.val == "fragment":
+			// "." "." "." then fragment name then "on" Type then "{...}"
+			for pos < len(toks) && !(peek().kind == "ident") {
+				next()
+			}
 			nameTok := next()
 			for pos < len(toks) && !(peek().kind == "punct" && peek().val == "{") {
 				next()
@@ -568,6 +583,10 @@ func (s *Server) graphql(w0 http.ResponseWriter, r *http.Request) {
 		s.gqlReleaseMutation(w, sub, q, vars)
 		return
 	}
+	if strings.Contains(q, "createLinkedBranch(") {
+		s.gqlCreateLinkedBranch(w, sub, vars)
+		return
+	}
 	if strings.Contains(q, "addLabelsToLabelable(") || strings.Contains(q, "removeLabelsFromLabelable(") ||
 		strings.Contains(q, "clearLabelsFromLabelable(") {
 		s.gqlLabelableMutation(w, sub, q, vars)
@@ -579,7 +598,7 @@ func (s *Server) graphql(w0 http.ResponseWriter, r *http.Request) {
 	}
 	// issue mutations (gh issue create/comment/close/reopen)
 	if strings.Contains(q, "createIssue(") || strings.Contains(q, "updateIssue(") || strings.Contains(q, "addComment(") ||
-		strings.Contains(q, "closeIssue(") || strings.Contains(q, "reopenIssue(") {
+		strings.Contains(q, "closeIssue(") || strings.Contains(q, "reopenIssue(") || strings.Contains(q, "deleteIssue(") {
 		s.gqlIssueMutation(w, sub, q, vars)
 		return
 	}
@@ -614,6 +633,8 @@ func (s *Server) graphql(w0 http.ResponseWriter, r *http.Request) {
 		}
 		eff := s.repoSub(sub, owner, name)
 		switch {
+		case strings.Contains(q, "IssueStatus") || strings.Contains(q, "assigned: issues("):
+			s.gqlIssueStatus(w, eff, repo, q, vars)
 		case strings.Contains(q, "issueOrPullRequest("):
 			s.gqlIssueOrPR(w, eff, repo, str("number"))
 		case strings.Contains(q, "pullRequests(") || strings.Contains(q, "pullRequests{"):
@@ -851,8 +872,6 @@ func (s *Server) gqlPullRequest(w http.ResponseWriter, eff *Subaccount, repo Rep
 }
 
 func (s *Server) gqlIssues(w http.ResponseWriter, eff *Subaccount, repo Repo, q string, vars map[string]any) {
-	rows, _ := s.st.DB.Query(`SELECT number,title,body,state,author FROM issues WHERE owner=? AND name=? ORDER BY number`, repo.Owner, repo.Name)
-	defer rows.Close()
 	state := ""
 	if st, ok := vars["state"].(string); ok {
 		state = strings.ToLower(st)
@@ -862,16 +881,30 @@ func (s *Server) gqlIssues(w http.ResponseWriter, eff *Subaccount, repo Repo, q 
 			state = strings.ToLower(st)
 		}
 	}
+	// Collect rows before fetching labels: the SQLite pool is limited to one
+	// connection, so nested queries inside an open row iterator would deadlock.
+	type issueRow struct {
+		n                       int
+		title, body, st, author string
+	}
+	rows, _ := s.st.DB.Query(`SELECT number,title,body,state,author FROM issues WHERE owner=? AND name=? ORDER BY number`, repo.Owner, repo.Name)
+	var list []issueRow
+	if rows != nil {
+		for rows.Next() {
+			var r issueRow
+			if rows.Scan(&r.n, &r.title, &r.body, &r.st, &r.author) == nil {
+				list = append(list, r)
+			}
+		}
+		rows.Close()
+	}
 	var nodes []map[string]any
-	for rows.Next() {
-		var n int
-		var title, body, st, author string
-		_ = rows.Scan(&n, &title, &body, &st, &author)
-		if state != "" && state != "all" && st != state {
+	for _, r := range list {
+		if state != "" && state != "all" && r.st != state {
 			continue
 		}
-		obj := s.gqlIssueObj(repo.Owner, repo.Name, n, title, body, st, author)
-		obj["labels"] = s.gqlIssueLabels(repo.Owner, repo.Name, n)
+		obj := s.gqlIssueObj(repo.Owner, repo.Name, r.n, r.title, r.body, r.st, r.author)
+		obj["labels"] = s.gqlIssueLabels(repo.Owner, repo.Name, r.n)
 		nodes = append(nodes, obj)
 	}
 	writeGraphQL(w, map[string]any{"repository": map[string]any{
@@ -967,6 +1000,27 @@ func (s *Server) gqlIssueMutation(w http.ResponseWriter, sub *Subaccount, q stri
 		return ""
 	}
 	switch {
+	case strings.Contains(q, "deleteIssue("):
+		id := getS("issueId")
+		owner, name, num, ok := parseObjID(strings.TrimPrefix(id, "I_"))
+		if !ok {
+			writeGraphQL(w, nil, gqlError{Message: "issue not found"})
+			return
+		}
+		if s.isExternal(owner, name) {
+			writeGraphQL(w, nil, gqlError{Message: "external repository " + owner + "/" + name + " is read-only"})
+			return
+		}
+		eff := s.repoSub(sub, owner, name)
+		if roleLevel(eff.Role) < 20 {
+			writeGraphQL(w, nil, gqlError{Message: "developer role required (and repo must be whitelisted)"})
+			return
+		}
+		if err := s.st.DeleteIssue(owner, name, num, eff.Login); err != nil {
+			writeGraphQL(w, nil, gqlError{Message: err.Error()})
+			return
+		}
+		writeGraphQL(w, map[string]any{"deleteIssue": map[string]any{"repository": map[string]any{"id": "R_" + owner + "_" + name}}})
 	case strings.Contains(q, "closeIssue(") || strings.Contains(q, "reopenIssue("):
 		id := getS("issueId")
 		owner, name, num, eff, ok := s.resolveIssueID(id)
@@ -1537,15 +1591,21 @@ func (s *Server) findReleaseByID(id int64) (owner, name string, rel Release, ok 
 	if err != nil {
 		return "", "", Release{}, false
 	}
-	defer rows.Close()
+	found := false
 	if rows.Next() {
-		_ = rows.Scan(&owner, &name)
-		r, e := s.st.releaseByID(owner, name, id)
-		if e == nil {
-			return owner, name, r, true
+		if rows.Scan(&owner, &name) == nil {
+			found = true
 		}
 	}
-	return "", "", Release{}, false
+	rows.Close()
+	if !found {
+		return "", "", Release{}, false
+	}
+	r, e := s.st.releaseByID(owner, name, id)
+	if e != nil {
+		return "", "", Release{}, false
+	}
+	return owner, name, r, true
 }
 
 // ---- labels ----
@@ -1721,4 +1781,109 @@ func (s *Server) gqlLabelableMutation(w http.ResponseWriter, sub *Subaccount, q 
 		setLabels(cur)
 		writeGraphQL(w, map[string]any{"addLabelsToLabelable": map[string]any{"clientMutationId": nil}})
 	}
+}
+
+// gqlIssueStatus serves gh issue status: assigned / mentioned / authored open
+// issue sets for the viewer. The proxy has no assignees/mentions, so assigned
+// and mentioned are always empty and authored = issues authored by the viewer
+// (or all open issues when the viewer has none? no: strictly authored by viewer).
+func (s *Server) gqlIssueStatus(w http.ResponseWriter, eff *Subaccount, repo Repo, q string, vars map[string]any) {
+	viewer, _ := vars["viewer"].(string)
+	if viewer == "" {
+		viewer = eff.Login
+	}
+	list := func(where, who string) map[string]any {
+		// The proxy has no assignees/mentions support: assigned and mentioned
+		// sets are always empty; authored shows open issues created by viewer.
+		if who == "" {
+			return map[string]any{"totalCount": 0, "nodes": []map[string]any{}}
+		}
+		rows, _ := s.st.DB.Query(`SELECT number,title,body,state,author FROM issues WHERE owner=? AND name=? AND state='open' AND author=? ORDER BY updated_at DESC`, repo.Owner, repo.Name, who)
+		type issueRow struct {
+			n                       int
+			title, body, st, author string
+		}
+		var listRows []issueRow
+		if rows != nil {
+			for rows.Next() {
+				var r issueRow
+				if rows.Scan(&r.n, &r.title, &r.body, &r.st, &r.author) == nil {
+					listRows = append(listRows, r)
+				}
+			}
+			rows.Close()
+		}
+		nodes := []map[string]any{}
+		for _, r := range listRows {
+			obj := s.gqlIssueObj(repo.Owner, repo.Name, r.n, r.title, r.body, r.st, r.author)
+			obj["labels"] = s.gqlIssueLabels(repo.Owner, repo.Name, r.n)
+			obj["url"] = ""
+			obj["updatedAt"] = "2026-01-01T00:00:00Z"
+			nodes = append(nodes, obj)
+		}
+		return map[string]any{"totalCount": len(nodes), "nodes": nodes}
+	}
+	writeGraphQL(w, map[string]any{"repository": map[string]any{
+		"name": repo.Name, "nameWithOwner": repo.Owner + "/" + repo.Name, "owner": map[string]any{"login": repo.Owner},
+		"hasIssuesEnabled": true,
+		"assigned":         list("assignee", ""),
+		"mentioned":        list("mentioned", ""),
+		"authored":         list("createdBy", viewer),
+	}})
+}
+
+// gqlCreateLinkedBranch serves gh issue develop: create a branch from the given
+// oid (usually default branch head) for the issue, recording the caller as
+// branch owner. The branch is local and pushed on demand by the client.
+func (s *Server) gqlCreateLinkedBranch(w http.ResponseWriter, sub *Subaccount, vars map[string]any) {
+	in, _ := vars["input"].(map[string]any)
+	issueID, _ := in["issueId"].(string)
+	repoID, _ := in["repositoryId"].(string)
+	name, _ := in["name"].(string)
+	oid, _ := in["oid"].(string)
+	owner, rname := parseGqlRepoID(repoID)
+	if owner == "" || rname == "" {
+		// fallback: derive repo from issue id
+		if strings.HasPrefix(issueID, "I_") {
+			owner, rname, _, _ = parseObjID(strings.TrimPrefix(issueID, "I_"))
+		}
+	}
+	if owner == "" || rname == "" {
+		writeGraphQL(w, nil, gqlError{Message: "repository not found"})
+		return
+	}
+	if s.isExternal(owner, rname) {
+		writeGraphQL(w, nil, gqlError{Message: "external repository " + owner + "/" + rname + " is read-only"})
+		return
+	}
+	eff := s.repoSub(sub, owner, rname)
+	if roleLevel(eff.Role) < 20 {
+		writeGraphQL(w, nil, gqlError{Message: "developer role required (and repo must be whitelisted)"})
+		return
+	}
+	if name == "" {
+		name = "issue-branch"
+	}
+	if name == "main" || name == "master" {
+		writeGraphQL(w, nil, gqlError{Message: "branch name is reserved"})
+		return
+	}
+	// In GitHub the `name` may omit the owner prefix; repo branches are
+	// plain names here.
+	if strings.HasPrefix(name, owner+"/") || strings.Contains(name, ":") {
+		// GitHub supports "<owner>/<branch>" link names; take the branch part.
+		if i := strings.LastIndex(name, ":"); i >= 0 {
+			name = name[i+1:]
+		}
+		name = strings.TrimPrefix(name, owner+"/")
+	}
+	if err := s.st.CreateBranch(owner, rname, name, oid); err != nil {
+		writeGraphQL(w, nil, gqlError{Message: err.Error()})
+		return
+	}
+	s.st.SetBranchOwner(owner, rname, name, eff.Login)
+	s.st.emitEvent("github.repo", "github.repo/"+owner+"/"+rname, "branch_created", map[string]any{"branch": name, "actor": eff.Login, "issue_id": issueID})
+	writeGraphQL(w, map[string]any{"createLinkedBranch": map[string]any{"linkedBranch": map[string]any{
+		"id": "LB_" + name, "ref": map[string]any{"name": name, "prefix": "refs/heads/", "target": map[string]any{"oid": RefSHA(s.st.RepoDir(owner, rname), "refs/heads/"+name)}},
+	}}})
 }
