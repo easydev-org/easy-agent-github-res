@@ -365,15 +365,20 @@ func (s *Store) UpdatePR(owner, name string, number int, title, body string) (PR
 }
 
 func (s *Store) CommentPR(owner, name string, number int, body string) (Comment, error) {
+	return s.CommentPRAs(owner, name, number, body, "")
+}
+
+// CommentPRAs records a PR comment with the author subaccount login.
+func (s *Store) CommentPRAs(owner, name string, number int, body, author string) (Comment, error) {
 	if _, err := s.prGet(owner, name, number); err != nil {
 		return Comment{}, err
 	}
-	res, err := s.DB.Exec(`INSERT INTO comments(owner,name,pr_number,body,kind) VALUES(?,?,?,?, 'comment')`, owner, name, number, body)
+	res, err := s.DB.Exec(`INSERT INTO comments(owner,name,pr_number,author,body,kind) VALUES(?,?,?,?,?, 'comment')`, owner, name, number, author, body)
 	if err != nil {
 		return Comment{}, err
 	}
 	id, _ := res.LastInsertId()
-	return Comment{ID: id, Body: body, Kind: "comment"}, nil
+	return Comment{ID: id, Author: author, Body: body, Kind: "comment"}, nil
 }
 
 func (s *Store) ClosePR(owner, name string, number int) (PR, error) {
@@ -390,10 +395,15 @@ func (s *Store) ClosePR(owner, name string, number int) (PR, error) {
 }
 
 func (s *Store) ReviewPR(owner, name string, number int, event, body string) error {
+	return s.ReviewPRAs(owner, name, number, event, body, "")
+}
+
+// ReviewPRAs records a review with the reviewer subaccount login.
+func (s *Store) ReviewPRAs(owner, name string, number int, event, body, reviewer string) error {
 	if _, err := s.prGet(owner, name, number); err != nil {
 		return err
 	}
-	_, err := s.DB.Exec(`INSERT INTO reviews(owner,name,pr_number,state,body) VALUES(?,?,?,?,?)`, owner, name, number, event, body)
+	_, err := s.DB.Exec(`INSERT INTO reviews(owner,name,pr_number,reviewer,state,body) VALUES(?,?,?,?,?,?)`, owner, name, number, reviewer, event, body)
 	return err
 }
 

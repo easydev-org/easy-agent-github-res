@@ -16,6 +16,12 @@ Local-only **github-proxy** + ARP GitHub resource service for easy-agent.
   created through the proxy (`source=local`) or on repos/orgs explicitly added to the
   admin whitelist. Every other repo (e.g. mirrored upstream repos) is limited to
   `watcher`/`tourist` (read-only) for everyone, regardless of the subaccount role.
+- **Real `gh` CLI compatible**: HTTPS (`-tls-cert`/`-tls-key`), GraphQL shim for the
+  gh 2.46 queries (auth status, repo create/list/view/delete, issue/pr/run/workflow
+  views & mutations), plus REST endpoints gh uses. Responses are pruned to the
+  requested GraphQL fields so gh's strict decoder accepts them. (gh requires HTTPS
+  for enterprise hosts; `gh pr checkout` with a non-default port is a known gh
+  limitation.)
 - **REST subset** under `/api/v3` for `lgh`: user, org/user repos, repo, branches, tags,
   contents, git refs, pulls (incl. comments/reviews/merge/close/reopen/checks/diff),
   issues, actions (runs/jobs/cancel/rerun/logs/workflows/dispatch), local-only search,
@@ -51,7 +57,8 @@ go build -o bin/lgh ./cmd/lgh
 
 Flags: `-dir`, `-addr`, `-host`, `-admin-token`, `-github-token` (fallback token; per
 account tokens can be stored via admin API), `-github-api`, `-github-proxy`, `-nats`
-(empty disables ARP), `-poll`, `-run-poll`, `-sync-poll`, `-worker`, `-seed`.
+(empty disables ARP), `-poll`, `-run-poll`, `-sync-poll`, `-worker`, `-seed`,
+`-tls-cert`, `-tls-key` (HTTPS, required by real gh CLI).
 
 ### Admin API (`X-Admin-Token`)
 
@@ -84,6 +91,18 @@ lgh api [-X METHOD] [-f k=v] PATH    # restricted to implemented REST paths
 
 ```sh
 go test ./...
+```
+
+Real gh CLI 2.46 smoke (HTTPS):
+```sh
+gh auth status
+gh repo create easydev-org-test/demo-gh --public
+gh repo list easydev-org-test
+gh repo clone easydev-org-test/demo-gh
+gh issue create/list/view/comment/close/reopen
+gh pr create/list/view/checks/comment/review/diff/merge/close/reopen
+gh workflow list/view [--yaml]/run; gh run list/view/cancel/rerun
+gh repo delete easydev-org-test/demo-gh --yes
 ```
 
 Covers: SQLite store + bare git ops, REST PR/issue/action flow, role/whitelist

@@ -1,6 +1,8 @@
 package proxy
 
 import (
+	"archive/zip"
+	"bytes"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -37,6 +39,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, map[string]any{"ok": true, "service": "github-proxy"})
 	})
+	mux.HandleFunc("/api/graphql", s.graphql)
 	mux.HandleFunc("/api/v3/", s.api)
 	mux.HandleFunc("/admin/", s.admin)
 	mux.HandleFunc("/", s.gitHTTP)
@@ -122,6 +125,8 @@ func (s *Server) api(w http.ResponseWriter, r *http.Request) {
 	p = strings.TrimRight(p, "/")
 	parts := strings.Split(strings.TrimPrefix(p, "/"), "/")
 	switch {
+	case p == "" && r.Method == http.MethodGet:
+		writeJSON(w, 200, map[string]any{"current_user_url": s.host + "/api/v3/user"})
 	case p == "/user" && r.Method == http.MethodGet:
 		s.hUser(w, sub)
 	case p == "/auth/token" && r.Method == http.MethodGet:
@@ -130,6 +135,10 @@ func (s *Server) api(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, map[string]any{"resources": map[string]any{"core": map[string]any{"limit": 5000, "remaining": 5000}}})
 	case len(parts) == 3 && parts[0] == "orgs" && parts[2] == "repos":
 		s.hOrgRepos(w, r, sub, parts[1])
+	case len(parts) == 1 && parts[0] == "users" && r.Method == http.MethodGet:
+		writeErr(w, 404, "not found")
+	case len(parts) == 2 && parts[0] == "users" && r.Method == http.MethodGet:
+		s.hUserLookup(w, sub, parts[1])
 	case len(parts) == 2 && parts[0] == "users" && parts[1] == "repos":
 		s.hOrgRepos(w, r, sub, sub.Account)
 	case len(parts) == 2 && parts[0] == "user" && parts[1] == "repos":
@@ -224,6 +233,19 @@ func (s *Server) hRepo(w http.ResponseWriter, r *http.Request, sub *Subaccount, 
 	// (repos created via the proxy or listed in the whitelist keep their role)
 	sub = s.repoSub(sub, owner, name)
 	if len(rest) == 0 {
+		if r.Method == http.MethodDelete {
+			if roleLevel(sub.Role) < 30 {
+				writeErr(w, 403, "maintainer role required (and repo must be whitelisted)")
+				return
+			}
+			_ = os.RemoveAll(s.st.RepoDir(owner, name))
+			_, _ = s.st.DB.Exec(`DELETE FROM repos WHERE owner=? AND name=?`, owner, name)
+			_, _ = s.st.DB.Exec(`DELETE FROM prs WHERE owner=? AND name=?`, owner, name)
+			_, _ = s.st.DB.Exec(`DELETE FROM issues WHERE owner=? AND name=?`, owner, name)
+			s.st.emitEvent("github.repo", "github.repo/"+owner+"/"+name, "repo_deleted", map[string]any{"actor": sub.Login})
+			w.WriteHeader(204)
+			return
+		}
 		if r.Method == http.MethodGet {
 			writeJSON(w, 200, map[string]any{
 				"id": name, "name": name, "full_name": owner + "/" + name, "owner": map[string]any{"login": owner},
@@ -244,6 +266,16 @@ func (s *Server) hRepo(w http.ResponseWriter, r *http.Request, sub *Subaccount, 
 	case "tags":
 		tags, _ := s.st.Tags(owner, name)
 		writeJSON(w, 200, tags)
+	case "readme":
+		repo2, _ := s.st.Repo2(owner, name)
+		b64, err := s.st.ReadFile(owner, name, repo2.DefaultBranch, "README.md")
+		if err != nil {
+			writeErr(w, 404, "readme not found")
+			return
+		}
+		data, _ := base64.StdEncoding.DecodeString(b64)
+		writeJSON(w, 200, map[string]any{"name": "README.md", "path": "README.md", "encoding": "base64", "content": b64, "size": len(data),
+			"html_url": s.host + "/" + owner + "/" + name + "#readme"})
 	case "contents":
 		s.hContents(w, r, sub, owner, name, strings.Join(rest[1:], "/"))
 	case "git":
@@ -365,6 +397,18 @@ func (s *Server) hContents(w http.ResponseWriter, r *http.Request, sub *Subaccou
 		return
 	}
 	b64, err := s.st.ReadFile(owner, name, ref, p)
+	if err != nil && r.URL.Query().Get("ref") == "" {
+		// fall back to any branch containing the file (e.g. new workflow file
+		// not yet on the default branch)
+		if brs, _ := s.st.Branches(owner, name); len(brs) > 0 {
+			for _, b := range brs {
+				if b2, e2 := s.st.ReadFile(owner, name, b.Name, p); e2 == nil {
+					b64, err = b2, nil
+					break
+				}
+			}
+		}
+	}
 	if err != nil {
 		writeErr(w, 404, err.Error())
 		return
@@ -518,6 +562,21 @@ func (s *Server) hPulls(w http.ResponseWriter, r *http.Request, sub *Subaccount,
 	if len(rest) == 1 {
 		switch r.Method {
 		case http.MethodGet:
+			if acc := r.Header.Get("Accept"); strings.Contains(acc, "vnd.github.v3.diff") || strings.Contains(acc, "vnd.github.v3.patch") {
+				prs, _ := s.st.PRs(owner, name)
+				for _, p := range prs {
+					if p.Number == n {
+						out, err := gitOut(s.st.RepoDir(owner, name), "diff", p.Base+"..."+p.Head)
+						if err != nil {
+							writeErr(w, 500, err.Error())
+							return
+						}
+						w.Header().Set("Content-Type", "text/x-patch")
+						_, _ = io.WriteString(w, out)
+						return
+					}
+				}
+			}
 			prs, _ := s.st.PRs(owner, name)
 			for _, p := range prs {
 				if p.Number == n {
@@ -575,7 +634,7 @@ func (s *Server) hPulls(w http.ResponseWriter, r *http.Request, sub *Subaccount,
 				writeErr(w, 422, "body is required")
 				return
 			}
-			c, err := s.st.CommentPR(owner, name, n, body.Body)
+			c, err := s.st.CommentPRAs(owner, name, n, body.Body, sub.Login)
 			if err != nil {
 				writeErr(w, 404, err.Error())
 				return
@@ -607,7 +666,7 @@ func (s *Server) hPulls(w http.ResponseWriter, r *http.Request, sub *Subaccount,
 				body.Event = "COMMENT"
 			}
 			ev := strings.ToLower(body.Event)
-			if err := s.st.ReviewPR(owner, name, n, ev, body.Body); err != nil {
+			if err := s.st.ReviewPRAs(owner, name, n, ev, body.Body, sub.Login); err != nil {
 				writeErr(w, 404, err.Error())
 				return
 			}
@@ -819,6 +878,55 @@ func (s *Server) hIssues(w http.ResponseWriter, r *http.Request, sub *Subaccount
 	writeErr(w, 404, "not found")
 }
 
+// workflowFiles returns the workflow file names on a branch (empty if none).
+func workflowFiles(dir, branch string) []string {
+	out, err := git(dir, "local", "ls-tree", "--name-only", branch+":.github/workflows")
+	if err != nil {
+		return nil
+	}
+	var files []string
+	for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
+		line = strings.TrimSpace(line)
+		if line != "" && (strings.HasSuffix(line, ".yml") || strings.HasSuffix(line, ".yaml")) {
+			files = append(files, line)
+		}
+	}
+	return files
+}
+
+// resolveWorkflow resolves a workflow reference (file name, stem, numeric id
+// as shown by GitHub's API, or "0") to a file name and stable id. It searches
+// the default branch first, then any branch/tag containing workflows.
+func (s *Server) resolveWorkflow(owner, name, ref string) (file string, id int, ok bool) {
+	repo, err := s.st.Repo2(owner, name)
+	if err != nil {
+		return "", 0, false
+	}
+	dir := s.st.RepoDir(owner, name)
+	var branches []string
+	if ref != "" {
+		branches = append(branches, ref)
+	}
+	branches = append(branches, repo.DefaultBranch)
+	if brs, _ := s.st.Branches(owner, name); len(brs) > 0 {
+		for _, b := range brs {
+			if b.Name != repo.DefaultBranch && b.Name != ref {
+				branches = append(branches, b.Name)
+			}
+		}
+	}
+	for _, br := range branches {
+		files := workflowFiles(dir, br)
+		for i, f := range files {
+			stem := strings.TrimSuffix(strings.TrimSuffix(f, ".yml"), ".yaml")
+			if f == ref || stem == ref || strconv.Itoa(i+1) == ref || (ref == "0" && i == 0) {
+				return f, i + 1, true
+			}
+		}
+	}
+	return "", 0, false
+}
+
 func (s *Server) hActions(w http.ResponseWriter, r *http.Request, sub *Subaccount, owner, name string, rest []string) {
 	if len(rest) == 0 {
 		writeErr(w, 404, "not found")
@@ -870,6 +978,18 @@ func (s *Server) hActions(w http.ResponseWriter, r *http.Request, sub *Subaccoun
 				writeErr(w, 404, "run not found")
 				return
 			}
+			if len(rest) == 3 && rest[2] == "artifacts" && r.Method == http.MethodGet {
+				writeJSON(w, 200, map[string]any{"total_count": 0, "artifacts": []any{}})
+				return
+			}
+			if len(rest) == 3 && rest[2] == "timing" && r.Method == http.MethodGet {
+				writeJSON(w, 200, map[string]any{"run_duration_ms": 1000, "billable": map[string]any{}})
+				return
+			}
+			if len(rest) == 3 && rest[2] == "logs" && r.Method == http.MethodGet && strings.Contains(r.Header.Get("Accept"), "zip") {
+				s.serveRunLogsZip(w, r, owner, name, id)
+				return
+			}
 			if len(rest) == 3 && rest[2] == "cancel" && r.Method == http.MethodPost {
 				if roleLevel(sub.Role) < 20 {
 					writeErr(w, 403, "developer role required")
@@ -907,21 +1027,23 @@ func (s *Server) hActions(w http.ResponseWriter, r *http.Request, sub *Subaccoun
 		}
 	case "workflows":
 		if len(rest) == 1 && r.Method == http.MethodGet {
-			// list workflow files from the default branch
-			repo, err := s.st.Repo2(owner, name)
-			if err != nil {
-				writeErr(w, 404, err.Error())
-				return
-			}
 			dir := s.st.RepoDir(owner, name)
-			out, _ := gitOut(dir, "ls-tree", "--name-only", repo.DefaultBranch, ".github/workflows")
-			var wfs []map[string]any
-			for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
-				line = strings.TrimSpace(line)
-				if line == "" {
-					continue
+			repo2, _ := s.st.Repo2(owner, name)
+			files := workflowFiles(dir, repo2.DefaultBranch)
+			if len(files) == 0 {
+				if brs, _ := s.st.Branches(owner, name); len(brs) > 0 {
+					for _, b := range brs {
+						if f := workflowFiles(dir, b.Name); len(f) > 0 {
+							files = f
+							break
+						}
+					}
 				}
-				wfs = append(wfs, map[string]any{"id": line, "name": strings.TrimSuffix(line, ".yml"), "path": ".github/workflows/" + line})
+			}
+			var wfs []map[string]any
+			for i, line := range files {
+				wfs = append(wfs, map[string]any{"id": i + 1, "name": strings.TrimSuffix(strings.TrimSuffix(line, ".yml"), ".yaml"),
+					"path": ".github/workflows/" + line, "state": "active"})
 			}
 			if wfs == nil {
 				wfs = []map[string]any{}
@@ -929,12 +1051,65 @@ func (s *Server) hActions(w http.ResponseWriter, r *http.Request, sub *Subaccoun
 			writeJSON(w, 200, map[string]any{"total_count": len(wfs), "workflows": wfs})
 			return
 		}
+		if len(rest) == 3 && rest[2] == "runs" && r.Method == http.MethodGet {
+			runs, err := s.st.Runs(owner, name)
+			if err != nil {
+				writeErr(w, 404, err.Error())
+				return
+			}
+			wfFilter := rest[1]
+			var out []map[string]any
+			for _, run := range runs {
+				if wfFilter != "" && strconv.FormatInt(run.ID, 10) != wfFilter && run.Workflow != wfFilter &&
+					strings.TrimSuffix(strings.TrimSuffix(run.Workflow, ".yml"), ".yaml") != strings.TrimSuffix(strings.TrimSuffix(wfFilter, ".yml"), ".yaml") {
+					continue
+				}
+				out = append(out, runJSON(run))
+			}
+			if out == nil {
+				out = []map[string]any{}
+			}
+			writeJSON(w, 200, map[string]any{"total_count": len(out), "workflow_runs": out})
+			return
+		}
+		if len(rest) == 2 && r.Method == http.MethodGet {
+			repo2, err := s.st.Repo2(owner, name)
+			if err != nil {
+				writeErr(w, 404, err.Error())
+				return
+			}
+			wf, idNum, ok := s.resolveWorkflow(owner, name, rest[1])
+			if !ok {
+				writeErr(w, 404, "workflow not found: "+rest[1])
+				return
+			}
+			data := []byte{}
+			ref := r.URL.Query().Get("ref")
+			if ref != "" {
+				if b64, serr := s.st.ReadFile(owner, name, ref, ".github/workflows/"+wf); serr == nil {
+					data, _ = base64.StdEncoding.DecodeString(b64)
+				}
+			}
+			if len(data) == 0 {
+				if b64, serr := s.st.ReadFile(owner, name, repo2.DefaultBranch, ".github/workflows/"+wf); serr == nil {
+					data, _ = base64.StdEncoding.DecodeString(b64)
+				}
+			}
+			writeJSON(w, 200, map[string]any{"id": idNum, "name": strings.TrimSuffix(strings.TrimSuffix(wf, ".yml"), ".yaml"),
+				"path": ".github/workflows/" + wf, "state": "active", "content": string(data),
+				"html_url": s.host + "/" + owner + "/" + name + "/actions/workflows/" + wf, "badge_url": ""})
+			return
+		}
 		if len(rest) >= 2 && rest[len(rest)-1] == "dispatches" && r.Method == http.MethodPost {
 			if roleLevel(sub.Role) < 20 {
 				writeErr(w, 403, "developer role required")
 				return
 			}
-			wf := rest[1]
+			wf, _, ok := s.resolveWorkflow(owner, name, rest[1])
+			if !ok {
+				writeErr(w, 404, "workflow not found: "+rest[1])
+				return
+			}
 			var body struct {
 				Ref    string            `json:"ref"`
 				Inputs map[string]string `json:"inputs"`
@@ -943,6 +1118,9 @@ func (s *Server) hActions(w http.ResponseWriter, r *http.Request, sub *Subaccoun
 			if body.Ref == "" {
 				repo, _ := s.st.Repo2(owner, name)
 				body.Ref = repo.DefaultBranch
+			}
+			if strings.HasPrefix(body.Ref, "refs/heads/") {
+				body.Ref = strings.TrimPrefix(body.Ref, "refs/heads/")
 			}
 			run, err := s.st.TriggerRunAs(owner, name, wf, body.Ref, body.Inputs, sub.Login)
 			if err != nil {
@@ -977,10 +1155,18 @@ func (s *Server) hActions(w http.ResponseWriter, r *http.Request, sub *Subaccoun
 }
 
 func runJSON(r ActionRun) map[string]any {
+	branch := strings.TrimPrefix(r.Ref, "refs/heads/")
 	return map[string]any{
-		"id": r.ID, "run_id": r.ID, "name": r.Workflow, "workflow": r.Workflow, "head_branch": strings.TrimPrefix(r.Ref, "refs/heads/"),
+		"id": r.ID, "run_id": r.ID, "run_number": r.ID, "run_attempt": 1,
+		"name": r.Workflow, "workflow_id": 1, "workflow": r.Workflow, "head_branch": branch, "head_sha": "",
 		"status": r.Status, "conclusion": r.Conclusion, "html_url": r.URL, "duration_s": r.DurationS,
 		"display_title": r.Workflow + " (" + r.Ref + ")",
+		"event":         "workflow_dispatch", "actor": map[string]any{"login": ""}, "triggering_actor": map[string]any{"login": ""},
+		"created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z", "run_started_at": "2026-01-01T00:00:00Z",
+		"jobs_url": "", "logs_url": "", "check_suite_id": 1, "check_suite_node_id": "",
+		"head_commit":     map[string]any{"id": "", "message": r.Workflow},
+		"repository":      map[string]any{"id": 1, "name": "", "full_name": "", "private": false},
+		"head_repository": map[string]any{"id": 1, "name": "", "full_name": "", "private": false},
 	}
 }
 
@@ -1316,4 +1502,60 @@ func cfgToken(r *http.Request) string {
 		return strings.TrimSpace(a[7:])
 	}
 	return ""
+}
+
+// hUserLookup serves GET /api/v3/users/<login> so tools like `gh repo create`
+// can tell whether the target is a user or an organization. Accounts with
+// subaccounts (or whitelisted orgs) are reported as Organization.
+func (s *Server) hUserLookup(w http.ResponseWriter, sub *Subaccount, login string) {
+	var cnt int
+	_ = s.st.DB.QueryRow(`SELECT COUNT(*) FROM subaccounts WHERE account=?`, login).Scan(&cnt)
+	if cnt == 0 {
+		_ = s.st.DB.QueryRow(`SELECT COUNT(*) FROM whitelist WHERE kind='org' AND value=?`, login).Scan(&cnt)
+	}
+	if cnt > 0 {
+		writeJSON(w, 200, map[string]any{"login": login, "id": 1, "type": "Organization", "name": login, "avatar_url": ""})
+		return
+	}
+	writeJSON(w, 200, map[string]any{"login": login, "id": 2, "type": "User", "name": login, "avatar_url": ""})
+}
+
+// serveRunLogsZip serves cached logs as a GitHub-style zip archive for
+// `gh run view --log`, while plain GET /logs returns text (lgh default).
+func (s *Server) serveRunLogsZip(w http.ResponseWriter, r *http.Request, owner, name string, runID int64) {
+	rows, err := s.st.DB.Query(`SELECT l.job_id,l.path,COALESCE(j.name,'job') FROM action_logs l LEFT JOIN action_jobs j ON j.id=l.job_id WHERE l.run_id=?`, runID)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	defer rows.Close()
+	type entry struct {
+		name string
+		data []byte
+	}
+	var entries []entry
+	for rows.Next() {
+		var jobID int64
+		var p, jn string
+		_ = rows.Scan(&jobID, &p, &jn)
+		b, err := os.ReadFile(p)
+		if err != nil {
+			continue
+		}
+		entries = append(entries, entry{name: fmt.Sprintf("%s/%d_%s.txt", jn, jobID, jn), data: b})
+	}
+	if len(entries) == 0 {
+		writeErr(w, 404, "no cached logs for this run yet (sync pending)")
+		return
+	}
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	for _, e := range entries {
+		f, _ := zw.Create(e.name)
+		_, _ = f.Write(e.data)
+	}
+	_ = zw.Close()
+	w.Header().Set("Content-Type", "application/zip")
+	w.Header().Set("X-Log-Source", "local-cache")
+	_, _ = w.Write(buf.Bytes())
 }

@@ -43,6 +43,8 @@ func main() {
 		syncPoll   = flag.Duration("sync-poll", 5*time.Second, "outbound GitHub sync interval")
 		worker     = flag.Bool("worker", true, "enable outbound GitHub worker (no-op without token)")
 		seed       = flag.String("seed", "", "dev: seed repos as 'owner/name:default_branch:protected,protected;...'")
+		tlsCert    = flag.String("tls-cert", "", "TLS certificate file (enables HTTPS; required by real gh CLI which only speaks https for enterprise hosts)")
+		tlsKey     = flag.String("tls-key", "", "TLS private key file")
 	)
 	flag.Parse()
 	arp.WatchParentDeath()
@@ -87,7 +89,13 @@ func main() {
 	httpSrv := &http.Server{Addr: *addr, Handler: srv.Handler()}
 	go func() {
 		slog.Info("github-proxy listening", "addr", *addr, "host", *host, "dir", *dir)
-		if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		var err error
+		if *tlsCert != "" && *tlsKey != "" {
+			err = httpSrv.ListenAndServeTLS(*tlsCert, *tlsKey)
+		} else {
+			err = httpSrv.ListenAndServe()
+		}
+		if err != nil && err != http.ErrServerClosed {
 			slog.Error("http server", "err", err)
 			os.Exit(1)
 		}

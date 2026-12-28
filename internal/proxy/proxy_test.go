@@ -208,6 +208,11 @@ func TestRESTPRFlow(t *testing.T) {
 	}
 
 	// workflow dispatch => queued + outbox dispatch; no GitHub token => awaiting state
+	if _, err := e.st.PushCommitsAs("acme", "demo", "main", "add workflow", []FileChange{
+		{Path: ".github/workflows/ci.yml", Content: "on: workflow_dispatch\njobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo hi\n"},
+	}, "alice"); err != nil {
+		t.Fatal(err)
+	}
 	code, out = e.api(dev, "POST", "/repos/acme/demo/actions/workflows/ci.yml/dispatches", map[string]any{"ref": "main"})
 	if code != 201 {
 		t.Fatalf("dispatch: %d %v", code, out)
