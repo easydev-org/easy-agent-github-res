@@ -302,8 +302,7 @@ func (s *Server) hRepo(w http.ResponseWriter, r *http.Request, sub *Subaccount, 
 			// repository settings; anything else is rejected explicitly (never
 			// silently ignored or forwarded).
 			allowed := map[string]bool{
-				"name": true, "description": true, "homepage": true, "default_branch": true,
-				"has_issues": true, "has_wiki": true, "has_projects": true,
+				"name": true, "description": true, "default_branch": true,
 			}
 			var raw map[string]any
 			if err := json.NewDecoder(r.Body).Decode(&raw); err != nil {
@@ -312,23 +311,18 @@ func (s *Server) hRepo(w http.ResponseWriter, r *http.Request, sub *Subaccount, 
 			}
 			for k := range raw {
 				if !allowed[k] {
-					writeErr(w, 422, "unsupported by github-proxy: repository field "+strconv.Quote(k)+" cannot be edited (supported: name, description, homepage, default_branch, has_issues, has_wiki, has_projects)")
+					writeErr(w, 422, "unsupported by github-proxy: repository field "+strconv.Quote(k)+" cannot be edited (supported: name, description, default_branch)")
 					return
 				}
 			}
 			var b struct {
 				Name          string  `json:"name"`
 				Description   *string `json:"description"`
-				Homepage      *string `json:"homepage"`
 				DefaultBranch *string `json:"default_branch"`
-				HasIssues     *bool   `json:"has_issues"`
-				HasWiki       *bool   `json:"has_wiki"`
-				HasProjects   *bool   `json:"has_projects"`
 			}
 			_ = json.NewDecoder(bytes.NewReader(mustMarshal(raw))).Decode(&b)
 			updated, err := s.st.UpdateRepo(owner, name, RepoUpdate{
-				Name: b.Name, Description: b.Description, Homepage: b.Homepage, DefaultBranch: b.DefaultBranch,
-				HasIssues: b.HasIssues, HasWiki: b.HasWiki, HasProjects: b.HasProjects,
+				Name: b.Name, Description: b.Description, DefaultBranch: b.DefaultBranch,
 			}, sub.Login)
 			if err != nil {
 				writeErr(w, 422, err.Error())

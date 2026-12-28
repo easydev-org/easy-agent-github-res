@@ -536,21 +536,9 @@ func (s *Store) UpdateRepo(owner, name string, upd RepoUpdate, actor string) (Re
 		}
 		name = newName
 		s.emitEvent("github.repo", "github.repo/"+owner+"/"+name, "repo_renamed", map[string]any{"old_name": owner + "/" + repo.Name, "new_name": owner + "/" + newName, "actor": actor})
-		for _, q := range []string{
-			`UPDATE repos SET description=?, default_branch=?, homepage=? WHERE owner=? AND name=?`,
-		} {
-			home := ""
-			if upd.Homepage != nil {
-				home = *upd.Homepage
-			}
-			_, _ = s.DB.Exec(q, repo.Description, repo.DefaultBranch, home, owner, name)
-		}
+		_, _ = s.DB.Exec(`UPDATE repos SET description=?, default_branch=? WHERE owner=? AND name=?`, repo.Description, repo.DefaultBranch, owner, name)
 	} else {
-		home := ""
-		if upd.Homepage != nil {
-			home = *upd.Homepage
-		}
-		if _, err := s.DB.Exec(`UPDATE repos SET description=?, default_branch=?, homepage=? WHERE owner=? AND name=?`, repo.Description, repo.DefaultBranch, home, owner, name); err != nil {
+		if _, err := s.DB.Exec(`UPDATE repos SET description=?, default_branch=? WHERE owner=? AND name=?`, repo.Description, repo.DefaultBranch, owner, name); err != nil {
 			return Repo{}, err
 		}
 	}

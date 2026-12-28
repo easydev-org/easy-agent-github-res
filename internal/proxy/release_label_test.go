@@ -146,9 +146,23 @@ func TestRepoEditAndRename(t *testing.T) {
 		t.Fatalf("dev PATCH = %d", code)
 	}
 	// edit description + default branch
-	code, out := e.api(maint, "PATCH", "/repos/acme/oldname", map[string]any{"description": "after", "default_branch": "devbranch", "homepage": "https://example.com"})
+	code, out := e.api(maint, "PATCH", "/repos/acme/oldname", map[string]any{"description": "after", "default_branch": "devbranch"})
 	if code != 200 || out["description"] != "after" || out["default_branch"] != "devbranch" {
 		t.Fatalf("edit: %d %v", code, out)
+	}
+	// disallowed fields must be rejected (never silently ignored)
+	for _, field := range []map[string]any{
+		{"homepage": "https://example.com"},
+		{"has_issues": false},
+		{"has_wiki": true},
+		{"has_projects": true},
+		{"visibility": "private"},
+		{"archived": true},
+	} {
+		code, body := e.rawAPI(maint, "PATCH", "/repos/acme/oldname", field)
+		if code != 422 || !strings.Contains(body, "unsupported by github-proxy: repository field") {
+			t.Fatalf("PATCH %v = %d %s, want 422 unsupported", field, code, body)
+		}
 	}
 	if got, _ := exec.Command("git", "-C", e.st.RepoDir("acme", "oldname"), "symbolic-ref", "HEAD").Output(); strings.TrimSpace(string(got)) != "refs/heads/devbranch" {
 		t.Fatalf("HEAD after default branch change = %q", got)
