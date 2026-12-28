@@ -151,6 +151,11 @@ func (s *Store) SeedAs(owner, name, defaultBranch, description, creator string, 
 		return err
 	}
 	s.SeedDefaultLabels(owner, name)
+	// The repo creator owns the default branch (so a developer who created the
+	// repo can push to its default branch, while other developers cannot).
+	if creator != "" && creator != "maintainer" && creator != "admin" {
+		s.SetBranchOwner(owner, name, defaultBranch, creator)
+	}
 	return nil
 }
 

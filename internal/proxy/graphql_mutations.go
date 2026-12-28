@@ -148,7 +148,8 @@ func (s *Server) gqlIssueMutationResolve(sub *Subaccount, name string, in map[st
 			}
 			id, _ := res.LastInsertId()
 			node := map[string]any{"__typename": "IssueComment", "id": "IC_" + strconv.FormatInt(id, 10), "body": body,
-				"author": s.gqlUserMini(eff.Login), "createdAt": "2026-01-01T00:00:00Z",
+				"author": s.gqlUserMini(eff.Login), "authorAssociation": "MEMBER", "viewerDidAuthor": true, "includesCreatedEdit": false, "isMinimized": false, "minimizedReason": "", "reactionGroups": []any{}, "editor": nil,
+				"createdAt": "2026-01-01T00:00:00Z", "updatedAt": "2026-01-01T00:00:00Z",
 				"url": s.host + "/" + owner + "/" + rname + "/issues/" + strconv.Itoa(num) + "#issuecomment-" + strconv.FormatInt(id, 10)}
 			return map[string]any{"clientMutationId": inputStr(in, "clientMutationId"),
 				"commentEdge": map[string]any{"node": node}, "comment": node, "subject": nil}, nil
@@ -170,7 +171,8 @@ func (s *Server) gqlIssueMutationResolve(sub *Subaccount, name string, in map[st
 				return nil, err
 			}
 			node := map[string]any{"__typename": "IssueComment", "id": "C_" + strconv.FormatInt(c.ID, 10), "body": body,
-				"author": s.gqlUserMini(eff.Login), "createdAt": "2026-01-01T00:00:00Z",
+				"author": s.gqlUserMini(eff.Login), "authorAssociation": "MEMBER", "viewerDidAuthor": true, "includesCreatedEdit": false, "isMinimized": false, "minimizedReason": "", "reactionGroups": []any{}, "editor": nil,
+				"createdAt": "2026-01-01T00:00:00Z", "updatedAt": "2026-01-01T00:00:00Z",
 				"url": s.host + "/" + owner + "/" + rname + "/pull/" + strconv.Itoa(num) + "#issuecomment-" + strconv.FormatInt(c.ID, 10)}
 			s.st.emitEvent("github.repo", "github.repo/"+owner+"/"+rname, "pr_commented", map[string]any{"number": num, "comment_id": c.ID, "body": body, "actor": eff.Login})
 			return map[string]any{"clientMutationId": inputStr(in, "clientMutationId"),

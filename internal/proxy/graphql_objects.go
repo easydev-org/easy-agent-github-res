@@ -328,9 +328,9 @@ func (s *Server) gqlIssueObjFull(owner, name string, n int, title, body, state, 
 	for _, c := range comments {
 		commentNodes = append(commentNodes, map[string]any{
 			"__typename": "IssueComment", "id": "IC_" + strconv.FormatInt(c.ID, 10), "body": c.Body,
-			"author": s.gqlUserMini(c.Author), "authorAssociation": "MEMBER", "createdAt": "2026-01-01T00:00:00Z",
+			"author": s.gqlUserMini(c.Author), "authorAssociation": "MEMBER", "viewerDidAuthor": false, "createdAt": "2026-01-01T00:00:00Z",
 			"updatedAt": "2026-01-01T00:00:00Z", "url": "", "reactionGroups": []any{},
-			"isMinimized": false, "minimizedReason": "", "includesCreatedEdit": false,
+			"isMinimized": false, "minimizedReason": "", "includesCreatedEdit": false, "editor": nil,
 		})
 	}
 	if commentNodes == nil {
@@ -382,9 +382,9 @@ func (s *Server) gqlPRObj(owner, name string, eff *Subaccount, p PR) map[string]
 	for _, c := range comments {
 		commentNodes = append(commentNodes, map[string]any{
 			"__typename": "IssueComment", "id": "C_" + strconv.FormatInt(c.ID, 10), "body": c.Body,
-			"author": s.gqlUserMini(c.Author), "authorAssociation": "MEMBER", "createdAt": "2026-01-01T00:00:00Z",
+			"author": s.gqlUserMini(c.Author), "authorAssociation": "MEMBER", "viewerDidAuthor": false, "createdAt": "2026-01-01T00:00:00Z",
 			"updatedAt": "2026-01-01T00:00:00Z", "url": "", "reactionGroups": []any{},
-			"isMinimized": false, "minimizedReason": "", "includesCreatedEdit": false,
+			"isMinimized": false, "minimizedReason": "", "includesCreatedEdit": false, "editor": nil,
 		})
 	}
 	reviews, _ := s.st.Reviews(owner, name, p.Number)
@@ -405,7 +405,7 @@ func (s *Server) gqlPRObj(owner, name string, eff *Subaccount, p PR) map[string]
 		}
 		reviewNodes = append(reviewNodes, map[string]any{
 			"__typename": "PullRequestReview", "id": "RV_" + strconv.FormatInt(rv.ID, 10), "body": rv.Body,
-			"state": st, "author": s.gqlUserMini(rv.Reviewer), "authorAssociation": "MEMBER",
+			"state": st, "author": s.gqlUserMini(rv.Reviewer), "authorAssociation": "MEMBER", "viewerDidAuthor": false,
 			"submittedAt": "2026-01-01T00:00:00Z", "createdAt": "2026-01-01T00:00:00Z",
 			"updatedAt": "2026-01-01T00:00:00Z", "url": "", "reactionGroups": []any{},
 			"comments": map[string]any{"totalCount": 0, "nodes": []any{}, "pageInfo": gqlPageInfo()},
