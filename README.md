@@ -111,6 +111,12 @@ github-proxy` / `UNSUPPORTED` error; there is no fallback to real GitHub.
   dispatched to GitHub by the outbound worker (via `-github-proxy` if set);
   status/jobs/logs are cached locally and served to `gh run ...`. Runs queued
   before a GitHub token existed are re-queued automatically once one is set.
+- **Run id mapping**: `run_id_map` records (local run id, upstream GitHub run id,
+  url, attempt, matched_by). Dispatch matching uses the dispatch time window plus
+  head SHA and never reuses an upstream run already mapped to another local run
+  (so concurrent dispatches don't collide); reruns keep history per attempt.
+  `gh run view/list` return both `id` (local) and `upstream_run_id`; run API
+  endpoints accept either a local id or a GitHub run id (`resolved_from_upstream`).
 - If a repo has an `upstream_url` (admin: `POST /admin/upstream
   {owner,name,url}` or created with `source`), pushes are also mirrored to the
   upstream GitHub repo by the worker (`git push` with the account's GitHub
