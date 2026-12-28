@@ -68,16 +68,26 @@ func TestRolesAndMethodPermissions(t *testing.T) {
 	// watcher: read-only, watch allowed events
 	mustOK(t, e.call(RepoType, repo+"#watcher", "get_repo", map[string]any{}))
 	mustOK(t, e.call(RepoType, repo+"#watcher", "list_tags", map[string]any{}))
-	mustOK(t, e.call(RepoType, repo+"#watcher", "watch_add", map[string]any{"events": []string{"protected_branch_updated", "tag_created"}}))
+	// Fixed per-role notification resources: notify_events lists the role's set.
+	out := mustOK(t, e.call(RepoType, repo+"#watcher", "notify_events", map[string]any{}))
+	if out["role"] != "watcher" {
+		t.Fatalf("notify_events role = %v", out["role"])
+	}
 	rp := e.call(RepoType, repo+"#watcher", "watch_add", map[string]any{"events": []string{"pr_opened"}})
-	mustForbidden(t, rp, "event_not_allowed_for_role")
+	if rp.OK {
+		t.Fatal("watch_add should be removed (fixed per-role notifications)")
+	}
 	rp = e.call(RepoType, repo+"#watcher", "create_branch", map[string]any{"name": "w-branch"})
 	mustForbidden(t, rp, "")
 	rp = e.call(RepoType, repo+"#watcher", "merge_pr", map[string]any{"number": 1})
 	mustForbidden(t, rp, "")
 
 	// developer covers watcher's events and can watch own-object events too
-	mustOK(t, e.call(RepoType, repo+"#dev", "watch_add", map[string]any{"events": []string{"protected_branch_updated", "tag_created", "pr_opened", "branch_pushed", "action_run_completed"}}))
+	// developer's fixed set includes pr_opened/branch_pushed/action_run_completed.
+	out = mustOK(t, e.call(RepoType, repo+"#dev", "notify_events", map[string]any{}))
+	if out["role"] != "developer" {
+		t.Fatalf("notify_events role = %v", out["role"])
+	}
 
 	// developer cannot create protected branch / tag / merge
 	rp = e.call(RepoType, repo+"#dev", "create_branch", map[string]any{"name": "main"})
@@ -90,7 +100,7 @@ func TestRolesAndMethodPermissions(t *testing.T) {
 	mustForbidden(t, rp, "")
 
 	// developer creates branch -> branch resource, pushes, cannot push protected
-	out := mustOK(t, e.call(RepoType, repo+"#dev", "create_branch", map[string]any{"name": "feat/x"}))
+	out = mustOK(t, e.call(RepoType, repo+"#dev", "create_branch", map[string]any{"name": "feat/x"}))
 	branchRID := out["branch_resource_id"].(string)
 	e.roles.Set(BranchType, branchRID, "developer")
 	mustOK(t, e.call(BranchType, branchRID, "push_commits", map[string]any{"branch": "feat/x", "message": "c1"}))

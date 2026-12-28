@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"path"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -388,21 +389,29 @@ type WatchRemoveArgs struct {
 
 var allowedEvents = map[string]map[string]bool{
 	"watcher": {
-		"protected_branch_updated": true, "tag_created": true, "branch_protection_changed": true,
+		"protected_branch_updated": true, "tag_created": true, "tag_pushed": true,
+		"branch_protection_changed": true,
 	},
 	"developer": {
-		"protected_branch_updated": true, "tag_created": true, "branch_protection_changed": true, "tag_deleted": true,
+		"protected_branch_updated": true, "tag_created": true, "tag_pushed": true, "branch_protection_changed": true,
+		"branch_created": true, "branch_pushed": true, "branch_deleted": true, "tag_deleted": true,
 		"pr_opened": true, "pr_updated": true, "pr_commented": true, "pr_review_submitted": true,
-		"pr_merged": true, "pr_closed": true, "pr_checks_updated": true,
-		"action_run_queued": true, "action_run_in_progress": true, "action_run_completed": true,
-		"branch_pushed": true, "branch_created": true, "branch_deleted": true,
+		"pr_merged": true, "pr_closed": true, "pr_reopened": true, "pr_checks_updated": true,
+		"action_run_queued": true, "action_run_in_progress": true, "action_run_completed": true, "action_run_discovered": true,
+		"issue_opened": true, "issue_updated": true, "issue_commented": true, "issue_closed": true, "issue_reopened": true, "issue_deleted": true,
+		"repo_updated": true, "repo_renamed": true, "mirror_created": true, "upstream_pushed": true, "user_mentioned": true,
 	},
 	"maintainer": {
-		"protected_branch_updated": true, "tag_created": true, "tag_deleted": true, "branch_protection_changed": true,
+		"protected_branch_updated": true, "tag_created": true, "tag_pushed": true, "branch_protection_changed": true,
+		"branch_created": true, "branch_pushed": true, "branch_deleted": true, "tag_deleted": true,
 		"pr_opened": true, "pr_updated": true, "pr_commented": true, "pr_review_submitted": true,
-		"pr_merged": true, "pr_closed": true, "pr_checks_updated": true,
-		"action_run_queued": true, "action_run_in_progress": true, "action_run_completed": true,
-		"branch_pushed": true, "branch_created": true, "branch_deleted": true, "release_published": true,
+		"pr_merged": true, "pr_closed": true, "pr_reopened": true, "pr_checks_updated": true,
+		"action_run_queued": true, "action_run_in_progress": true, "action_run_completed": true, "action_run_discovered": true,
+		"issue_opened": true, "issue_updated": true, "issue_commented": true, "issue_closed": true, "issue_reopened": true, "issue_deleted": true,
+		"repo_updated": true, "repo_renamed": true, "mirror_created": true, "upstream_pushed": true, "user_mentioned": true,
+		"release_published": true, "release_deleted": true,
+		"repo_created": true, "repo_deleted": true, "hook_rejected": true,
+		"label_created": true, "label_updated": true, "label_deleted": true,
 	},
 }
 
@@ -935,77 +944,28 @@ func (s *Service) registerMethods() {
 			return map[string]any{"cancelled": a.RunID}, nil
 		})
 
-	// ---------- watch subscriptions (stored per resource_id; role remembered by provider) ----------
-	arp.TypedMethod(svc, RepoType, arp.Method{MethodID: "watch_add", Effect: "write", RequiredScope: "repo:read", RequiredRole: "watcher",
-		Description: "Subscribe to event types (role whitelist enforced: watcher 3, developer covers watcher + own-object events, maintainer all)."},
-		func(ctx *arp.Ctx, a WatchAddArgs) (any, *arp.Error) {
-			owner, name, _, err := ParseRepoID(ctx.Resource)
-			if err != nil {
-				return nil, arp.NewError(arp.ErrInvalidArgs, err.Error(), nil)
-			}
-			if ec, ok := s.be.(interface{ IsExternal(owner, name string) bool }); ok && ec.IsExternal(owner, name) {
-				return nil, arp.NewError(arp.ErrForbidden, "external repository is read-only: watch subscriptions are not allowed", map[string]any{"reason": "external_read_only"})
-			}
+	// ---------- notifications ----------
+	// Per-role notification resources are fixed by the proxy event dispatcher:
+	// github.repo/<o>/<r>#maintainer, #developer, #watcher. There is no
+	// per-agent subscription (watch_add/remove/clear/list were removed).
+	arp.TypedMethod(svc, RepoType, arp.Method{MethodID: "notify_events", Effect: "read", RequiredScope: "repo:read", RequiredRole: "watcher",
+		Description: "List the fixed event types delivered to a role resource (github.repo/<o>/<r>#<role>)."},
+		func(ctx *arp.Ctx, a RepoArgs) (any, *arp.Error) {
 			role := ctx.Role
-			// For a per-agent github.repo#scope resource, remember its own subscription set.
-			allow := allowedEvents[role]
-			for _, ev := range a.Events {
-				if allow == nil || !allow[ev] {
-					return nil, arp.NewError(arp.ErrForbidden, fmt.Sprintf("event %q is not allowed for role %q", ev, role), map[string]any{"reason": "event_not_allowed_for_role", "event": ev, "role": role})
+			if i := strings.LastIndex(ctx.Resource, "#"); i >= 0 {
+				if r := ctx.Resource[i+1:]; r != "" {
+					role = r
 				}
 			}
-			s.mu.Lock()
-			cur := append([]string(nil), s.events[ctx.Resource]...)
-			seen := map[string]bool{}
-			for _, e := range cur {
-				seen[e] = true
+			if role != "watcher" && role != "developer" && role != "maintainer" {
+				return nil, arp.NewError(arp.ErrForbidden, "unknown role resource (want #maintainer|#developer|#watcher)", nil)
 			}
-			for _, ev := range a.Events {
-				if !seen[ev] {
-					cur = append(cur, ev)
-					seen[ev] = true
-				}
+			var evs []string
+			for ev := range allowedEvents[role] {
+				evs = append(evs, ev)
 			}
-			s.events[ctx.Resource] = cur
-			s.mu.Unlock()
-			return map[string]any{"resource_id": ctx.Resource, "events": cur, "role": role}, nil
-		})
-	arp.TypedMethod(svc, RepoType, arp.Method{MethodID: "watch_remove", Effect: "write", RequiredScope: "repo:read", RequiredRole: "watcher",
-		Description: "Unsubscribe from event types."},
-		func(ctx *arp.Ctx, a WatchRemoveArgs) (any, *arp.Error) {
-			rm := map[string]bool{}
-			for _, e := range a.Events {
-				rm[e] = true
-			}
-			s.mu.Lock()
-			var out []string
-			for _, e := range s.events[ctx.Resource] {
-				if !rm[e] {
-					out = append(out, e)
-				}
-			}
-			s.events[ctx.Resource] = out
-			s.mu.Unlock()
-			return map[string]any{"events": out}, nil
-		})
-	arp.TypedMethod(svc, RepoType, arp.Method{MethodID: "watch_clear", Effect: "write", RequiredScope: "repo:read", RequiredRole: "watcher",
-		Description: "Clear all subscriptions of this resource."},
-		func(ctx *arp.Ctx, a RepoArgs) (any, *arp.Error) {
-			s.mu.Lock()
-			delete(s.events, ctx.Resource)
-			s.mu.Unlock()
-			return map[string]any{"events": []string{}}, nil
-		})
-	arp.TypedMethod(svc, RepoType, arp.Method{MethodID: "watch_list", Effect: "read", RequiredScope: "repo:read", RequiredRole: "watcher",
-		Description: "List this resource's event subscriptions."},
-		func(ctx *arp.Ctx, a RepoArgs) (any, *arp.Error) {
-			s.mu.Lock()
-			cur := append([]string(nil), s.events[ctx.Resource]...)
-			s.mu.Unlock()
-			if cur == nil {
-				cur = []string{}
-			}
-			return map[string]any{"events": cur}, nil
+			sort.Strings(evs)
+			return map[string]any{"resource_id": ctx.Resource, "role": role, "events": evs}, nil
 		})
 
 	// provisioning: approve → provider remembers resource_id → role (no agent identity)

@@ -64,20 +64,36 @@ func TestWatcherNotifications(t *testing.T) {
 	for _, ev := range evs {
 		got[ev]++
 	}
-	if got["protected_branch_updated@github.repo/acme/demo"] != 1 {
-		t.Fatalf("want exactly one protected_branch_updated, got %v", evs)
+	// Fixed role resources: all three roles get protected branch + tag events (once each).
+	for _, role := range []string{"watcher", "developer", "maintainer"} {
+		if got["protected_branch_updated@github.repo/acme/demo#"+role] != 1 {
+			t.Fatalf("want one protected_branch_updated for #%s, got %v", role, evs)
+		}
+		if got["tag_created@github.repo/acme/demo#"+role] != 1 {
+			t.Fatalf("want one tag_created for #%s, got %v", role, evs)
+		}
 	}
-	if got["tag_created@github.repo/acme/demo"] != 1 {
-		t.Fatalf("want exactly one tag_created, got %v", evs)
-	}
-	// watcher role cannot subscribe to pr_opened / branch_pushed
+	// notify_events lists the fixed role set; watch_* methods no longer exist.
 	roles := arp.NewMemoryRoleStore()
-	roles.Set("github.repo", "github.repo/acme/demo#w2", "watcher")
+	roles.Set("github.repo", "github.repo/acme/demo#watcher", "watcher")
 	srv := arp.NewLocalServer(svc.ARP(), arp.Options{RoleStore: roles}, nil)
-	raw, _ := json.Marshal(map[string]any{"events": []string{"pr_opened", "branch_pushed", "issue_opened"}})
-	rp := srv.Dispatch(arp.Caller{}, "c2", "github.repo", "github.repo/acme/demo#w2", "watch_add", raw, "c2", 5000)
+	rp := srv.Dispatch(arp.Caller{}, "c2", "github.repo", "github.repo/acme/demo#watcher", "notify_events", []byte(`{}`), "c2", 5000)
+	if !rp.OK {
+		t.Fatalf("notify_events failed: %v", rp.Error)
+	}
+	var res map[string]any
+	_ = json.Unmarshal(rp.Result, &res)
+	evlist, _ := res["events"].([]any)
+	set := map[string]bool{}
+	for _, e := range evlist {
+		set[e.(string)] = true
+	}
+	if !set["protected_branch_updated"] || !set["tag_created"] || set["pr_opened"] || set["branch_pushed"] {
+		t.Fatalf("watcher fixed event set wrong: %v", evlist)
+	}
+	rp = srv.Dispatch(arp.Caller{}, "c3", "github.repo", "github.repo/acme/demo#watcher", "watch_add", []byte(`{"events":["pr_opened"]}`), "c3", 5000)
 	if rp.OK {
-		t.Fatal("watcher should not be allowed to subscribe to pr_opened/branch_pushed")
+		t.Fatal("watch_add should be gone")
 	}
 }
 
@@ -104,11 +120,18 @@ func TestUnprotectedDefaultBranchEmitsBranchPushed(t *testing.T) {
 	for _, ev := range evs {
 		got[ev]++
 	}
-	if got["branch_pushed@github.repo/acme/plain"] != 1 {
-		t.Fatalf("want one branch_pushed, got %v", evs)
+	for _, role := range []string{"developer", "maintainer"} {
+		if got["branch_pushed@github.repo/acme/plain#"+role] != 1 {
+			t.Fatalf("want one branch_pushed for #%s, got %v", role, evs)
+		}
 	}
-	if got["protected_branch_updated@github.repo/acme/plain"] != 0 {
-		t.Fatalf("unprotected branch emitted protected_branch_updated: %v", evs)
+	for _, role := range []string{"watcher", "developer", "maintainer"} {
+		if got["protected_branch_updated@github.repo/acme/plain#"+role] != 0 {
+			t.Fatalf("unprotected branch emitted protected_branch_updated for #%s: %v", role, evs)
+		}
+	}
+	if got["branch_pushed@github.repo/acme/plain#watcher"] != 0 {
+		t.Fatalf("watcher must not receive branch_pushed: %v", evs)
 	}
 }
 
@@ -207,20 +230,26 @@ func TestUnifiedEventsNoDuplicatesAndCoverage(t *testing.T) {
 	for _, ev := range delivered() {
 		counts[ev]++
 	}
-	for ev, want := range map[string]int{
-		"issue_opened@github.repo/acme/demo":        1,
-		"issue_commented@github.repo/acme/demo":     1,
-		"issue_closed@github.repo/acme/demo":        1,
-		"issue_reopened@github.repo/acme/demo":      1,
-		"pr_opened@github.repo/acme/demo":           1,
-		"pr_commented@github.repo/acme/demo":        1,
-		"pr_review_submitted@github.repo/acme/demo": 1,
-		"pr_merged@github.repo/acme/demo":           1,
-		"release_published@github.repo/acme/demo":   1,
-	} {
-		if counts[ev] != want {
-			t.Errorf("event %s count = %d, want %d (all=%v)", ev, counts[ev], want, counts)
+	// developer + maintainer receive each interaction event for this repo (once each).
+	for _, evType := range []string{"issue_opened", "issue_commented", "issue_closed", "issue_reopened",
+		"pr_opened", "pr_commented", "pr_review_submitted", "pr_merged"} {
+		for _, role := range []string{"developer", "maintainer"} {
+			key := evType + "@github.repo/acme/demo#" + role
+			if counts[key] != 1 {
+				t.Errorf("event %s count = %d, want 1 (all=%v)", key, counts[key], counts)
+			}
 		}
+	}
+	// release_published goes to maintainer only in the fixed role model.
+	if counts["release_published@github.repo/acme/demo#maintainer"] != 1 {
+		t.Errorf("release_published maintainer = %d, want 1", counts["release_published@github.repo/acme/demo#maintainer"])
+	}
+	if counts["release_published@github.repo/acme/demo#developer"] != 0 {
+		t.Errorf("release_published developer should be 0: %v", counts)
+	}
+	// bob authored issue #1 and PR #1; alice commented/reviewed/merged -> bob is mentioned.
+	if counts["user_mentioned@github.repo/acme/demo#developer"] == 0 {
+		t.Errorf("expected user_mentioned events for bob's PR/issue: %v", counts)
 	}
 }
 
@@ -237,7 +266,8 @@ func TestEventDispatcherResumesCursor(t *testing.T) {
 		return nil
 	}, 20*time.Millisecond, nil)
 	d.Drain(context.Background())
-	if len(got) != 2 {
+	// repo_created -> maintainer only; tag_pushed -> 3 roles => 4 deliveries.
+	if len(got) != 4 {
 		t.Fatalf("first drain got %v", got)
 	}
 	// new dispatcher (simulating restart) reads cursor and ignores old events
@@ -252,7 +282,12 @@ func TestEventDispatcherResumesCursor(t *testing.T) {
 	}
 	st.emitEvent("github.repo", "github.repo/acme/r", "tag_pushed", map[string]any{"tag": "v2"})
 	d2.Drain(context.Background())
-	if len(got) != 1 || got[0] != "tag_pushed" {
+	if len(got) != 3 {
 		t.Fatalf("after new event got %v", got)
+	}
+	for _, ev := range got {
+		if ev != "tag_pushed" {
+			t.Fatalf("unexpected event %v", got)
+		}
 	}
 }

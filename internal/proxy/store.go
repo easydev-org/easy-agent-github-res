@@ -260,11 +260,57 @@ func (s *Store) nextCounter(owner, name, kind string) (int, error) {
 // emitEvent records an event in the events table (for lgh events / SSE and for
 // the ARP notifier).
 func (s *Store) emitEvent(rt, rid, ev string, payload any) {
+	payload = s.enrichEventPayload(rt, rid, ev, payload)
 	b, _ := json.Marshal(payload)
 	_, _ = s.DB.Exec(`INSERT INTO events(resource_type,resource_id,event_type,payload_json) VALUES(?,?,?,?)`, rt, rid, ev, string(b))
 	if s.EventsWaker != nil {
 		s.EventsWaker()
 	}
+}
+
+// enrichEventPayload adds "repo" (owner/name) and "author" (the PR/issue
+// author, i.e. a local subaccount login) to interaction events so consumers
+// can notify the author when someone else replies/reviews/changes state.
+func (s *Store) enrichEventPayload(rt, rid, ev string, payload any) any {
+	m, ok := payload.(map[string]any)
+	if !ok {
+		return payload
+	}
+	out := make(map[string]any, len(m)+2)
+	for k, v := range m {
+		out[k] = v
+	}
+	var owner, name string
+	if strings.HasPrefix(rid, "github.repo/") {
+		parts := strings.SplitN(strings.TrimPrefix(rid, "github.repo/"), "/", 2)
+		if len(parts) == 2 {
+			owner, name = parts[0], parts[1]
+		}
+	}
+	if owner != "" {
+		if _, ok := out["repo"]; !ok {
+			out["repo"] = owner + "/" + name
+			out["owner"] = owner
+			out["rname"] = name
+		}
+	}
+	if _, ok := out["author"]; !ok && owner != "" {
+		if n, ok := out["number"].(int); ok {
+			switch {
+			case strings.HasPrefix(ev, "pr_"):
+				var a string
+				if s.DB.QueryRow(`SELECT author FROM prs WHERE owner=? AND name=? AND number=?`, owner, name, n).Scan(&a) == nil && a != "" {
+					out["author"] = a
+				}
+			case strings.HasPrefix(ev, "issue_"):
+				var a string
+				if s.DB.QueryRow(`SELECT author FROM issues WHERE owner=? AND name=? AND number=?`, owner, name, n).Scan(&a) == nil && a != "" {
+					out["author"] = a
+				}
+			}
+		}
+	}
+	return out
 }
 
 // Subaccount is a local identity mapped to a parent GitHub account with a role.
