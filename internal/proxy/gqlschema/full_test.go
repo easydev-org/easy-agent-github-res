@@ -11,6 +11,9 @@ func TestBuildFull(t *testing.T) {
 		t.Skip("set FULL_SCHEMA to test full GitHub schema")
 	}
 	// reuse Build by temporarily overriding SDL
+	if _, err := os.Stat("/tmp/github-schema-fixed.graphql"); err != nil {
+		t.Skip("no full schema at /tmp/github-schema-fixed.graphql")
+	}
 	orig := SDL
 	SDL = mustRead("/tmp/github-schema-fixed.graphql")
 	defer func() { SDL = orig }()
