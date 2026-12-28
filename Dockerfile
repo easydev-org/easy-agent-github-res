@@ -1,13 +1,13 @@
 # syntax=docker/dockerfile:1
 
-FROM golang:1.24-bookworm AS build
+FROM golang:1.27-trixie AS build
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
 COPY . .
 RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/github-res ./cmd/github-res
 
-FROM debian:bookworm-slim
+FROM debian:trixie-slim
 # git + git-http-backend (Git Smart HTTP), curl (pre-receive hook callbacks), CA certs (GitHub API).
 RUN apt-get update \
  && apt-get install -y --no-install-recommends git curl ca-certificates tzdata \

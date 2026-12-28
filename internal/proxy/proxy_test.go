@@ -711,3 +711,69 @@ func TestUnsupportedActionIsExplicit(t *testing.T) {
 		t.Fatalf("graphql unsupported = %s", b)
 	}
 }
+
+func TestOpsEndpointsAndHookPerms(t *testing.T) {
+	e := newTestEnv(t)
+	maint := e.subaccount("acme", "alice", "maintainer")
+	// /readyz and /metrics work without auth
+	resp, err := http.Get(e.http.URL + "/readyz")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ready map[string]any
+	_ = json.NewDecoder(resp.Body).Decode(&ready)
+	resp.Body.Close()
+	if resp.StatusCode != 200 || ready["ok"] != true {
+		t.Fatalf("readyz: %d %v", resp.StatusCode, ready)
+	}
+	// make one request with an explicit request id -> echoed
+	req, _ := http.NewRequest("GET", e.http.URL+"/api/v3/user", nil)
+	req.Header.Set("Authorization", "token "+maint)
+	req.Header.Set("X-Request-Id", "test-req-1")
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if got := resp.Header.Get("X-Request-Id"); got != "test-req-1" {
+		t.Fatalf("X-Request-Id = %q", got)
+	}
+	resp, err = http.Get(e.http.URL + "/metrics")
+	if err != nil {
+		t.Fatal(err)
+	}
+	buf := new(bytes.Buffer)
+	buf.ReadFrom(resp.Body)
+	resp.Body.Close()
+	m := buf.String()
+	for _, want := range []string{"github_proxy_requests_total", "github_proxy_errors_total", "github_proxy_repos", "github_proxy_runs_total", "github_proxy_subaccounts"} {
+		if !strings.Contains(m, want) {
+			t.Fatalf("metrics missing %s:\n%s", want, m)
+		}
+	}
+	// admin token comparison rejects wrong/empty token when configured
+	req, _ = http.NewRequest("GET", e.http.URL+"/admin/subaccounts", nil)
+	resp, _ = http.DefaultClient.Do(req)
+	resp.Body.Close()
+	if resp.StatusCode != 401 {
+		t.Fatalf("admin without token = %d", resp.StatusCode)
+	}
+	// repo created through API installs hooks with owner-only permissions
+	e.api(maint, "POST", "/orgs/acme/repos", map[string]any{"name": "permrepo"})
+	e.st.Seed("acme", "permrepo2", "main", "")
+	// trigger hook installation via git smart HTTP auth path: call the installer directly
+	dir := e.st.RepoDir("acme", "permrepo")
+	if err := InstallHook(dir, e.http.URL+"/admin/hook", "admin-secret"); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"pre-receive", "post-receive"} {
+		p := filepath.Join(dir, "hooks", name)
+		fi, err := os.Stat(p)
+		if err != nil {
+			t.Fatalf("hook %s missing: %v", name, err)
+		}
+		if fi.Mode().Perm() != 0700 {
+			t.Fatalf("hook %s perms = %o, want 700", name, fi.Mode().Perm())
+		}
+	}
+}

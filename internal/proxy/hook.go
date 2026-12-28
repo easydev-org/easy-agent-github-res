@@ -64,7 +64,7 @@ const identityCheck = `  case "$ref" in
 // bare repo. hookBase is the proxy's /admin/hook URL prefix.
 func InstallHook(dir, hookBase, adminToken string) error {
 	hooksDir := filepath.Join(dir, "hooks")
-	if err := os.MkdirAll(hooksDir, 0755); err != nil {
+	if err := os.MkdirAll(hooksDir, 0700); err != nil {
 		return err
 	}
 	for _, name := range []string{"pre-receive", "post-receive"} {
@@ -83,7 +83,9 @@ func InstallHook(dir, hookBase, adminToken string) error {
 			continue
 		}
 		tmp := p + ".tmp"
-		if err := os.WriteFile(tmp, []byte(script), 0755); err != nil {
+		// The script embeds the admin token: keep it owner-only (git executes
+		// hooks via the repository owner's process).
+		if err := os.WriteFile(tmp, []byte(script), 0700); err != nil {
 			return err
 		}
 		if err := os.Rename(tmp, p); err != nil {

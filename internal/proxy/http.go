@@ -3,11 +3,14 @@ package proxy
 import (
 	"archive/zip"
 	"bytes"
+	"context"
+	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/cgi"
 	"os"
@@ -15,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/graphql-go/graphql"
@@ -31,6 +35,8 @@ type Server struct {
 	gqlOnce         sync.Once
 	gqlSchemaCached *graphql.Schema
 	gqlErr          error
+	reqTotal        int64
+	errTotal        int64
 }
 
 func NewServer(st *Store, adminToken, host string) *Server {
@@ -47,11 +53,111 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, map[string]any{"ok": true, "service": "github-proxy"})
 	})
+	mux.HandleFunc("/readyz", func(w http.ResponseWriter, r *http.Request) {
+		if err := s.st.DB.PingContext(r.Context()); err != nil {
+			writeJSON(w, 503, map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		writeJSON(w, 200, map[string]any{"ok": true})
+	})
+	mux.HandleFunc("/metrics", s.metrics)
 	mux.HandleFunc("/api/graphql", s.graphql)
 	mux.HandleFunc("/api/v3/", s.api)
 	mux.HandleFunc("/admin/", s.admin)
 	mux.HandleFunc("/", s.gitHTTP)
-	return mux
+	return s.withAccessLog(s.withRequestID(mux))
+}
+
+type statusRecorder struct {
+	http.ResponseWriter
+	status int
+	bytes  int64
+}
+
+func (r *statusRecorder) WriteHeader(code int) {
+	r.status = code
+	r.ResponseWriter.WriteHeader(code)
+}
+func (r *statusRecorder) Write(b []byte) (int, error) {
+	if r.status == 0 {
+		r.status = 200
+	}
+	n, err := r.ResponseWriter.Write(b)
+	r.bytes += int64(n)
+	return n, err
+}
+func (r *statusRecorder) Flush() {
+	if f, ok := r.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+// withRequestID assigns X-Request-Id (echoing a client-supplied one when safe).
+func (s *Server) withRequestID(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		id := r.Header.Get("X-Request-Id")
+		if id == "" || len(id) > 64 || strings.ContainsAny(id, "\r\n") {
+			id = NewToken()[:16]
+		}
+		w.Header().Set("X-Request-Id", id)
+		next.ServeHTTP(w, r.WithContext(contextWithReqID(r.Context(), id)))
+	})
+}
+
+// withAccessLog logs one structured line per request (never logs credentials or bodies).
+func (s *Server) withAccessLog(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now()
+		rec := &statusRecorder{ResponseWriter: w}
+		next.ServeHTTP(rec, r)
+		if r.URL.Path == "/healthz" || r.URL.Path == "/readyz" {
+			return
+		}
+		path := r.URL.Path
+		if strings.Contains(path, "/hooks/") || strings.HasPrefix(path, "/admin/hook/") {
+			// hook scripts embed the admin token; keep the path only
+		}
+		slog.Info("http", "method", r.Method, "path", path, "status", rec.status,
+			"bytes", rec.bytes, "ms", time.Since(start).Milliseconds(), "request_id", reqIDFrom(r.Context()), "remote", clientIP(r))
+		atomic.AddInt64(&s.reqTotal, 1)
+		if rec.status >= 400 {
+			atomic.AddInt64(&s.errTotal, 1)
+		}
+	})
+}
+
+func clientIP(r *http.Request) string {
+	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+		if i := strings.IndexByte(xff, ','); i > 0 {
+			return strings.TrimSpace(xff[:i])
+		}
+		return strings.TrimSpace(xff)
+	}
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		return r.RemoteAddr
+	}
+	return host
+}
+
+// metrics exposes Prometheus text-format counters/gauges (no auth, no sensitive labels).
+func (s *Server) metrics(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+	var runs, repos, pending, outbox, accounts, subaccounts int
+	_ = s.st.DB.QueryRow(`SELECT COUNT(*) FROM action_runs`).Scan(&runs)
+	_ = s.st.DB.QueryRow(`SELECT COUNT(*) FROM repos WHERE source NOT IN ('mirror','upstream')`).Scan(&repos)
+	_ = s.st.DB.QueryRow(`SELECT COUNT(*) FROM action_runs WHERE status!='completed'`).Scan(&pending)
+	_ = s.st.DB.QueryRow(`SELECT COUNT(*) FROM outbox WHERE done_at=''`).Scan(&outbox)
+	_ = s.st.DB.QueryRow(`SELECT COUNT(*) FROM accounts`).Scan(&accounts)
+	_ = s.st.DB.QueryRow(`SELECT COUNT(*) FROM subaccounts`).Scan(&subaccounts)
+	fmt.Fprintf(w, "github_proxy_requests_total %d\n", atomic.LoadInt64(&s.reqTotal))
+	fmt.Fprintf(w, "github_proxy_errors_total %d\n", atomic.LoadInt64(&s.errTotal))
+	fmt.Fprintf(w, "github_proxy_repos %d\n", repos)
+	fmt.Fprintf(w, "github_proxy_runs_total %d\n", runs)
+	fmt.Fprintf(w, "github_proxy_runs_pending %d\n", pending)
+	fmt.Fprintf(w, "github_proxy_outbox_pending %d\n", outbox)
+	fmt.Fprintf(w, "github_proxy_accounts %d\n", accounts)
+	fmt.Fprintf(w, "github_proxy_subaccounts %d\n", subaccounts)
 }
 
 func writeJSON(w http.ResponseWriter, code int, v any) {
@@ -1442,9 +1548,15 @@ func (s *Server) hSearch(w http.ResponseWriter, r *http.Request, sub *Subaccount
 // --- admin API (operator only) ---
 
 func (s *Server) admin(w http.ResponseWriter, r *http.Request) {
-	if s.adminToken != "" && r.Header.Get("X-Admin-Token") != s.adminToken && r.URL.Query().Get("admin_token") != s.adminToken {
-		writeErr(w, 401, "admin token required")
-		return
+	if s.adminToken != "" {
+		got := r.Header.Get("X-Admin-Token")
+		if got == "" {
+			got = r.URL.Query().Get("admin_token")
+		}
+		if subtle.ConstantTimeCompare([]byte(got), []byte(s.adminToken)) != 1 {
+			writeErr(w, 401, "admin token required")
+			return
+		}
 	}
 	p := strings.TrimPrefix(r.URL.Path, "/admin")
 	switch {
@@ -1998,4 +2110,19 @@ func repoFlag(s *Server, owner, name string, which int) bool {
 		return hw
 	}
 	return hp
+}
+
+type reqIDKey struct{}
+
+func contextWithReqID(ctx context.Context, id string) context.Context {
+	return context.WithValue(ctx, reqIDKey{}, id)
+}
+
+func reqIDFrom(ctx context.Context) string {
+	if ctx != nil {
+		if v, ok := ctx.Value(reqIDKey{}).(string); ok {
+			return v
+		}
+	}
+	return ""
 }

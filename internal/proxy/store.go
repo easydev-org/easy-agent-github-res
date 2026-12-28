@@ -215,6 +215,8 @@ func Open(dir string) (*Store, error) {
 			}
 		}
 	}
+	// The SQLite file can contain GitHub account tokens: keep it owner-only.
+	_ = os.Chmod(filepath.Join(dir, "proxy.db"), 0600)
 	return &Store{Dir: dir, DB: db}, nil
 }
 

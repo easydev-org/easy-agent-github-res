@@ -182,6 +182,17 @@ kubectl apply -f deploy/k8s/pvc.yaml -f deploy/k8s/deployment.yaml -f deploy/k8s
 - Set `-host` to the URL clients use (ingress host or `https://...`), and `-github-proxy`
   when the pod needs an outbound HTTP proxy to reach GitHub.
 
+## Operations hardening
+
+- `/readyz` (DB ping), `/metrics` (Prometheus text: requests/errors/repos/runs/outbox/accounts).
+- Structured access logs on stderr (method, path, status, bytes, ms, request_id, remote IP; no
+  bodies or credentials); `X-Request-Id` is echoed/generated per request.
+- Admin token is compared in constant time; hook scripts and the SQLite file are owner-only
+  (0700/0600). Admin token can come from `-admin-token-file` or `GITHUB_PROXY_ADMIN_TOKEN`.
+- Graceful shutdown on SIGTERM/SIGINT.
+- Single replica by design (SQLite single-writer); no private-repository support (all repos are
+  public/readable per role+scope+whitelist policy).
+
 ## Tests
 
 ```sh
