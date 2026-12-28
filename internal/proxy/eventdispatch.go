@@ -241,20 +241,15 @@ func RoleEventSet(role string) map[string]bool {
 			"tag_pushed":  true,
 		}
 	case "developer":
-		// Collaborator: protected/tag baselines + PR/issue collaboration + repo
-		// metadata that affects clone/remote/sync. No branch pushes, no admin
-		// actions, no release/label/repo lifecycle.
+		// Collaborator: only work objects (PR / issue). Protected-branch/tag
+		// changes are discovered when opening/updating a PR; repo admin metadata
+		// is maintainer business. user_mentioned is delivered on the PR/issue
+		// object resource only, never via the repo role resource.
 		return map[string]bool{
-			"protected_branch_updated":  true,
-			"tag_created":               true,
-			"tag_pushed":                true,
-			"branch_protection_changed": true,
-			"pr_opened":                 true, "pr_updated": true, "pr_commented": true, "pr_review_submitted": true,
+			"pr_opened": true, "pr_updated": true, "pr_commented": true, "pr_review_submitted": true,
 			"pr_merged": true, "pr_closed": true, "pr_reopened": true, "pr_checks_updated": true,
 			"issue_opened": true, "issue_updated": true, "issue_commented": true,
 			"issue_closed": true, "issue_reopened": true, "issue_deleted": true,
-			"repo_updated": true, "repo_renamed": true, "mirror_created": true, "upstream_pushed": true,
-			"user_mentioned": true,
 		}
 	case "maintainer":
 		// Repository operator: PR review/merge + issue management + release/label/
@@ -270,12 +265,11 @@ func RoleEventSet(role string) map[string]bool {
 			"release_published":         true, "release_deleted": true,
 			"label_created": true, "label_updated": true, "label_deleted": true,
 			"repo_created": true, "repo_deleted": true, "hook_rejected": true,
-			"repo_updated": true, "repo_renamed": true, "mirror_created": true, "upstream_pushed": true,
+			"repo_renamed": true, "mirror_created": true, "upstream_pushed": true,
 			"pr_opened": true, "pr_updated": true, "pr_commented": true, "pr_review_submitted": true,
 			"pr_merged": true, "pr_closed": true, "pr_reopened": true, "pr_checks_updated": true,
 			"issue_opened": true, "issue_updated": true, "issue_commented": true,
 			"issue_closed": true, "issue_reopened": true, "issue_deleted": true,
-			"user_mentioned": true,
 		}
 	}
 	return map[string]bool{}
