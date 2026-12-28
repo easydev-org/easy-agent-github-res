@@ -4,6 +4,7 @@ metadata:
   name: github-proxy-data
   namespace: develop
 spec:
+  storageClassName: workspace-local
   accessModes: ["ReadWriteOnce"]
   resources:
     requests:

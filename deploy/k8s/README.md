@@ -15,7 +15,7 @@ kubectl apply -f deploy/k8s/ingress.example.yaml
 
 Smoke test from a pod in the cluster:
 ```sh
-curl -s http://github-proxy.develop.svc.cluster.local:8095/healthz
+curl -s http://github-proxy.develop.svc.cluster.local/healthz
 ```
 
 Notes:

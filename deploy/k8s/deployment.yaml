@@ -21,6 +21,8 @@ spec:
       terminationGracePeriodSeconds: 30
       securityContext:
         fsGroup: 10001
+      imagePullSecrets:
+        - name: ghcr-silver
       containers:
         - name: github-proxy
           image: ghcr.io/easydev-org/easy-agent-github-res:latest
@@ -29,9 +31,9 @@ spec:
             - "-dir=/data"
             - "-addr=0.0.0.0:8095"
             # Public base URL clients use to clone / fetch hooks. Override per environment.
-            - "-host=https://github-proxy.develop.svc.cluster.local"
-            - "-admin-token-file=/run/secrets/admin-token"
-            - "-github-token-file=/run/secrets/github-token"
+            - "-host=http://github-proxy.develop.svc.cluster.local"
+            - "-admin-token-file=/etc/github-proxy/secrets/admin-token"
+            - "-github-token-file=/etc/github-proxy/secrets/github-token"
             - "-github-proxy=http://mihomo.infra.svc:7890"
             - "-nats=nats://nats.develop.svc.cluster.local:4222"
             - "-worker=true"
@@ -46,10 +48,10 @@ spec:
             - name: data
               mountPath: /data
             - name: secrets
-              mountPath: /run/secrets
+              mountPath: /etc/github-proxy/secrets
               readOnly: true
           readinessProbe:
-            httpGet: { path: /healthz, port: http }
+            httpGet: { path: /readyz, port: http }
             initialDelaySeconds: 2
             periodSeconds: 5
           livenessProbe:
