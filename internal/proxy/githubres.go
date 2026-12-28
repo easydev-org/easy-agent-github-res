@@ -17,6 +17,24 @@ func NewBackend(st *Store) githubres.Backend { return &Backend{Store: st} }
 // the ARP service before registering watch subscriptions.
 func (b *Backend) IsExternal(owner, name string) bool { return b.Store.RepoIsExternal(owner, name) }
 
+// ListRepos implements the optional repoLister interface so the ARP poller
+// also diffs repos created through HTTP/GraphQL (not just ARP-provisioned ones).
+func (b *Backend) ListRepos() []string {
+	rows, err := b.Store.DB.Query(`SELECT owner,name FROM repos WHERE source NOT IN ('mirror','upstream') ORDER BY owner,name`)
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var o, n string
+		if rows.Scan(&o, &n) == nil {
+			out = append(out, o+"/"+n)
+		}
+	}
+	return out
+}
+
 func (b *Backend) Repo(owner, name string) (githubres.Repo, error) {
 	r, err := b.Store.Repo2(owner, name)
 	return githubres.Repo{Owner: r.Owner, Name: r.Name, DefaultBranch: r.DefaultBranch, Description: r.Description}, err

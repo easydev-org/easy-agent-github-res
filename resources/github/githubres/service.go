@@ -1073,6 +1073,15 @@ func (s *Service) SnapshotAll() (map[string]Snapshot, error) {
 		}
 		fake.mu.Unlock()
 	}
+	// Backends that own their repo list (the real on-disk store) can expose it
+	// so repos created via HTTP/GraphQL are polled too.
+	if lister, ok := s.be.(interface{ ListRepos() []string }); ok {
+		for _, k := range lister.ListRepos() {
+			if !contains(keys, k) {
+				keys = append(keys, k)
+			}
+		}
+	}
 	for _, k := range keys {
 		parts := strings.SplitN(k, "/", 2)
 		if len(parts) != 2 {
