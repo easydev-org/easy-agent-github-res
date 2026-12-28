@@ -1,0 +1,26 @@
+# Example ingress with TLS (gh CLI requires HTTPS for enterprise hosts).
+# Replace host + secret name; TLS can terminate here or via -tls-cert/-tls-key.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: github-proxy
+  namespace: develop
+  annotations:
+    nginx.ingress.kubernetes.io/proxy-body-size: "200m"
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "300"
+spec:
+  ingressClassName: nginx
+  tls:
+    - hosts: ["github-proxy.develop.example.com"]
+      secretName: github-proxy-tls
+  rules:
+    - host: github-proxy.develop.example.com
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: github-proxy
+                port:
+                  name: http

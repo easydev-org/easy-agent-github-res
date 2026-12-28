@@ -1,0 +1,80 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: github-proxy
+  namespace: develop
+  labels:
+    app: github-proxy
+spec:
+  # SQLite + bare git repos are single-writer: keep exactly one replica on one RWO volume.
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: github-proxy
+  template:
+    metadata:
+      labels:
+        app: github-proxy
+    spec:
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        fsGroup: 10001
+      containers:
+        - name: github-proxy
+          image: ghcr.io/easydev-org/easy-agent-github-res:latest
+          imagePullPolicy: IfNotPresent
+          args:
+            - "-dir=/data"
+            - "-addr=0.0.0.0:8095"
+            # Public base URL clients use to clone / fetch hooks. Override per environment.
+            - "-host=https://github-proxy.develop.svc.cluster.local"
+            - "-admin-token-file=/run/secrets/admin-token"
+            - "-github-token-file=/run/secrets/github-token"
+            - "-github-proxy=http://mihomo.infra.svc:7890"
+            - "-nats=nats://nats.develop.svc.cluster.local:4222"
+            - "-worker=true"
+            - "-sync-poll=5s"
+          env:
+            - name: GITHUB_PROXY_DIR
+              value: /data
+          ports:
+            - name: http
+              containerPort: 8095
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            - name: secrets
+              mountPath: /run/secrets
+              readOnly: true
+          readinessProbe:
+            httpGet: { path: /healthz, port: http }
+            initialDelaySeconds: 2
+            periodSeconds: 5
+          livenessProbe:
+            httpGet: { path: /healthz, port: http }
+            initialDelaySeconds: 10
+            periodSeconds: 15
+            failureThreshold: 5
+          resources:
+            requests: { cpu: 100m, memory: 128Mi }
+            limits: { cpu: "2", memory: 1Gi }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: false
+            runAsNonRoot: true
+            runAsUser: 10001
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: github-proxy-data
+        - name: secrets
+          secret:
+            secretName: github-proxy-secrets
+            defaultMode: 0400
+            items:
+              - key: admin-token
+                path: admin-token
+              - key: github-token
+                path: github-token

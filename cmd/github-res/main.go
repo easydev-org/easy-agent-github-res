@@ -19,7 +19,9 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"os/signal"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/easydev-org/easy-agent-core/arp"
@@ -30,24 +32,45 @@ import (
 
 func main() {
 	var (
-		dir        = flag.String("dir", ".", "data directory (repos/ + proxy.db + logs/)")
-		addr       = flag.String("addr", "127.0.0.1:8095", "proxy HTTP listen address")
-		host       = flag.String("host", "http://127.0.0.1:8095", "advertised base URL for clone/html URLs")
-		adminToken = flag.String("admin-token", "", "admin API token (X-Admin-Token); empty = no auth (dev)")
-		ghToken    = flag.String("github-token", "", "fallback GitHub token for outbound worker (also per account via admin API)")
-		ghAPI      = flag.String("github-api", "https://api.github.com", "GitHub REST base for outbound worker")
-		ghProxy    = flag.String("github-proxy", "", "HTTP(S) proxy URL for outbound GitHub traffic, e.g. http://mihomo.infra.svc:7890 (default: HTTPS_PROXY/HTTP_PROXY env)")
-		natsURL    = flag.String("nats", "nats://127.0.0.1:4222", "NATS URL for ARP resource service (empty = ARP disabled)")
-		poll       = flag.Duration("poll", 15*time.Second, "ARP poller interval")
-		runPoll    = flag.Duration("run-poll", 800*time.Millisecond, "run_action polling interval")
-		syncPoll   = flag.Duration("sync-poll", 5*time.Second, "outbound GitHub sync interval")
-		worker     = flag.Bool("worker", true, "enable outbound GitHub worker (no-op without token)")
-		seed       = flag.String("seed", "", "dev: seed repos as 'owner/name:default_branch:protected,protected;...'")
-		tlsCert    = flag.String("tls-cert", "", "TLS certificate file (enables HTTPS; required by real gh CLI which only speaks https for enterprise hosts)")
-		tlsKey     = flag.String("tls-key", "", "TLS private key file")
+		dir            = flag.String("dir", ".", "data directory (repos/ + proxy.db + logs/)")
+		addr           = flag.String("addr", "127.0.0.1:8095", "proxy HTTP listen address")
+		host           = flag.String("host", "http://127.0.0.1:8095", "advertised base URL for clone/html URLs")
+		adminToken     = flag.String("admin-token", envOr("GITHUB_PROXY_ADMIN_TOKEN", ""), "admin API token (X-Admin-Token); env GITHUB_PROXY_ADMIN_TOKEN")
+		adminTokenFile = flag.String("admin-token-file", "", "read the admin API token from this file (takes precedence over -admin-token)")
+		ghTokenFile    = flag.String("github-token-file", "", "read the fallback GitHub token from this file (takes precedence over -github-token)")
+		ghToken        = flag.String("github-token", "", "fallback GitHub token for outbound worker (also per account via admin API)")
+		ghAPI          = flag.String("github-api", "https://api.github.com", "GitHub REST base for outbound worker")
+		ghProxy        = flag.String("github-proxy", "", "HTTP(S) proxy URL for outbound GitHub traffic, e.g. http://mihomo.infra.svc:7890 (default: HTTPS_PROXY/HTTP_PROXY env)")
+		natsURL        = flag.String("nats", "nats://127.0.0.1:4222", "NATS URL for ARP resource service (empty = ARP disabled)")
+		poll           = flag.Duration("poll", 15*time.Second, "ARP poller interval")
+		runPoll        = flag.Duration("run-poll", 800*time.Millisecond, "run_action polling interval")
+		syncPoll       = flag.Duration("sync-poll", 5*time.Second, "outbound GitHub sync interval")
+		worker         = flag.Bool("worker", true, "enable outbound GitHub worker (no-op without token)")
+		seed           = flag.String("seed", "", "dev: seed repos as 'owner/name:default_branch:protected,protected;...'")
+		tlsCert        = flag.String("tls-cert", "", "TLS certificate file (enables HTTPS; required by real gh CLI which only speaks https for enterprise hosts)")
+		tlsKey         = flag.String("tls-key", "", "TLS private key file")
 	)
 	flag.Parse()
 	arp.WatchParentDeath()
+	if *adminTokenFile != "" {
+		b, err := os.ReadFile(*adminTokenFile)
+		if err != nil {
+			slog.Error("read admin token file", "err", err)
+			os.Exit(1)
+		}
+		*adminToken = strings.TrimSpace(string(b))
+	}
+	if *ghTokenFile != "" {
+		b, err := os.ReadFile(*ghTokenFile)
+		if err != nil {
+			slog.Error("read github token file", "err", err)
+			os.Exit(1)
+		}
+		*ghToken = strings.TrimSpace(string(b))
+	}
+	if *adminToken == "" {
+		slog.Warn("admin API is UNAUTHENTICATED: set -admin-token / GITHUB_PROXY_ADMIN_TOKEN in production")
+	}
 
 	st, err := proxy.Open(*dir)
 	if err != nil {
@@ -84,6 +107,14 @@ func main() {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	// Graceful shutdown on SIGTERM/SIGINT (Kubernetes sends SIGTERM).
+	sigCh := make(chan os.Signal, 2)
+	signal.Notify(sigCh, syscall.SIGTERM, syscall.SIGINT)
+	go func() {
+		sig := <-sigCh
+		slog.Info("shutting down", "signal", sig.String())
+		cancel()
+	}()
 
 	srv := proxy.NewServer(st, *adminToken, *host)
 	httpSrv := &http.Server{Addr: *addr, Handler: srv.Handler()}
@@ -133,7 +164,15 @@ func main() {
 	}
 
 	<-ctx.Done()
-	shutdownCtx, cf := context.WithTimeout(context.Background(), 3*time.Second)
+	shutdownCtx, cf := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cf()
 	_ = httpSrv.Shutdown(shutdownCtx)
+	slog.Info("github-proxy stopped")
+}
+
+func envOr(k, def string) string {
+	if v := os.Getenv(k); v != "" {
+		return v
+	}
+	return def
 }

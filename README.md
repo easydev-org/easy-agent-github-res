@@ -163,6 +163,25 @@ github-proxy` / `UNSUPPORTED` error; there is no fallback to real GitHub.
 - Anonymous (no token) access is read-only `tourist`, and only sees repos
   allowed by the whitelist policy like any other caller.
 
+## Deploy (container / Kubernetes)
+
+```sh
+docker build -t ghcr.io/easydev-org/easy-agent-github-res:latest .
+# deploy/ has PVC, Deployment (1 replica, Recreate), Service, example Secret + Ingress
+kubectl apply -f deploy/k8s/namespace.yaml
+kubectl -n develop create secret generic github-proxy-secrets \
+  --from-literal=admin-token="$(openssl rand -hex 24)" --from-literal=github-token=""
+kubectl apply -f deploy/k8s/pvc.yaml -f deploy/k8s/deployment.yaml -f deploy/k8s/service.yaml
+```
+
+- Tokens can be given as files (`-admin-token-file`, `-github-token-file`) or env
+  (`GITHUB_PROXY_ADMIN_TOKEN`) instead of command-line flags.
+- SIGTERM/SIGINT triggers graceful HTTP shutdown.
+- The image contains `git`, `git-http-backend`, `curl` (hook callbacks) and CA certs.
+- Single replica only: SQLite + bare repos are single-writer on one RWO PVC.
+- Set `-host` to the URL clients use (ingress host or `https://...`), and `-github-proxy`
+  when the pod needs an outbound HTTP proxy to reach GitHub.
+
 ## Tests
 
 ```sh
