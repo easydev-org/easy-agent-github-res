@@ -215,7 +215,7 @@ func (s *Server) graphql(w0 http.ResponseWriter, r *http.Request) {
 			writeGraphQL(w, map[string]any{"createRepository": map[string]any{"repository": nil}}, gqlError{Message: "not allowed to create repositories under " + owner})
 			return
 		}
-		if err := s.st.Seed(owner, name, "main", desc); err != nil {
+		if err := s.st.SeedSourceAs(owner, name, "main", desc, "local", sub.Login); err != nil {
 			writeGraphQL(w, map[string]any{"createRepository": map[string]any{"repository": nil}}, gqlError{Message: err.Error()})
 			return
 		}

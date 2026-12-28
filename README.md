@@ -70,22 +70,54 @@ account tokens can be stored via admin API), `-github-api`, `-github-proxy`, `-n
 - `GET /admin/events?since=&resource_id=`
 - `POST /admin/hook/pre-receive` (internal Git hook callback enforcing whitelist + protection)
 
-## lgh CLI
+## Client: real `gh` CLI only
+
+`lgh` has been removed. Use the upstream GitHub CLI (`gh`) against the proxy;
+everything below works with `gh` 2.46 (HTTPS required for enterprise hosts):
 
 ```sh
-lgh auth login --host http://127.0.0.1:8095 --token <subaccount-token>
-lgh auth status
-lgh repo list | view | create OWNER/NAME | clone | delete
-lgh pr list | view | diff | checks | create | comment | review | merge | close | reopen | checkout | status
-lgh issue list | view | create | comment | close | reopen
-lgh run list | view | watch | cancel | rerun | logs
-lgh workflow list | view | dispatch
-lgh account whoami | subaccounts | whitelist | whitelist-add | whitelist-remove
-lgh api [-X METHOD] [-f k=v] PATH    # restricted to implemented REST paths
+export GH_HOST=localhost:18443
+printf '%s' "$SUBACCOUNT_TOKEN" | gh auth login --hostname "$GH_HOST" --with-token
+gh auth status                                  # shows only the local subaccount
+gh repo create ACCOUNT/REPO --public
+gh repo list ACCOUNT | view | clone | delete
+gh issue create|list|view|comment|close|reopen
+gh pr create|list|view|checks|comment|review|diff|merge|close|reopen
+gh workflow list|view [--yaml]|run
+gh run list|view|cancel|rerun
+gh api /repos/OWNER/REPO ...
 ```
 
-`lgh` never contacts GitHub. `repo clone` uses a credential helper driven by
-`LGH_TOKEN`/`lgh auth token`, so tokens are not written into remote URLs.
+Git push/pull uses the subaccount token (any username, password = token). New
+commits **must** be authored and committed as the pushing subaccount
+(`git config user.name "$LOGIN"` and `git config user.email "$LOGIN@github-proxy.local"`),
+otherwise the pre-receive hook rejects the push. Merge commits created by the
+proxy are authored by the merging subaccount.
+
+Unsupported REST paths / GraphQL queries return an explicit `unsupported by
+github-proxy` / `UNSUPPORTED` error; there is no fallback to real GitHub.
+
+## Push → real GitHub and Actions
+
+- Actions are still never executed locally. `workflow_dispatch` is queued and
+  dispatched to GitHub by the outbound worker (via `-github-proxy` if set);
+  status/jobs/logs are cached locally and served to `gh run ...`. Runs queued
+  before a GitHub token existed are re-queued automatically once one is set.
+- If a repo has an `upstream_url` (admin: `POST /admin/upstream
+  {owner,name,url}` or created with `source`), pushes are also mirrored to the
+  upstream GitHub repo by the worker (`git push` with the account's GitHub
+  token), so `push`-triggered GitHub Actions run there.
+
+## Subaccount scope & lifecycle
+
+- `scope`: `*` (default) or comma-separated `owner/name`, `owner/*`,
+  `repo:owner/name`; out-of-scope repos return 404.
+- `PATCH /admin/subaccounts/<login>` `{disabled, role, scope}` (disable is
+  immediate), `DELETE /admin/subaccounts/<login>`, `POST /admin/rotate-token
+  {login}`. Invalid/disabled/rotated tokens are rejected with 401 even on
+  read paths (anonymous read-only `tourist` only when no credentials are sent).
+- Anonymous (no token) access is read-only `tourist`, and only sees repos
+  allowed by the whitelist policy like any other caller.
 
 ## Tests
 

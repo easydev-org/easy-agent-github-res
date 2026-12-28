@@ -22,8 +22,8 @@ func git(dir string, name string, args ...string) (string, error) {
 	cmd := exec.Command("git", args...)
 	cmd.Dir = dir
 	cmd.Env = append(os.Environ(),
-		"GIT_AUTHOR_NAME="+name, "GIT_AUTHOR_EMAIL="+name+"@local",
-		"GIT_COMMITTER_NAME="+name, "GIT_COMMITTER_EMAIL="+name+"@local",
+		"GIT_AUTHOR_NAME="+name, "GIT_AUTHOR_EMAIL="+identEmail(name),
+		"GIT_COMMITTER_NAME="+name, "GIT_COMMITTER_EMAIL="+identEmail(name),
 		"GIT_TERMINAL_PROMPT=0",
 	)
 	out, err := cmd.CombinedOutput()
@@ -49,7 +49,7 @@ func InitRepo(dir, defaultBranch, author, description string) error {
 	if _, err := git(dir, author, "symbolic-ref", "HEAD", "refs/heads/"+defaultBranch); err != nil {
 		return err
 	}
-	for _, kv := range [][2]string{{"http.receivepack", "true"}, {"http.uploadpack", "true"}, {"receive.denyNonFastForwards", "true"}} {
+	for _, kv := range [][2]string{{"http.receivepack", "true"}, {"http.uploadpack", "true"}, {"receive.denyNonFastForwards", "false"}} {
 		if _, err := git(dir, author, "config", kv[0], kv[1]); err != nil {
 			return err
 		}
@@ -164,8 +164,8 @@ func CommitFiles(dir, branch, message, author string, ops []FileOp, baseSha stri
 	}
 	defer os.RemoveAll(tmp)
 	env := append(os.Environ(), "GIT_INDEX_FILE="+filepath.Join(tmp, "index"),
-		"GIT_AUTHOR_NAME="+author, "GIT_AUTHOR_EMAIL="+author+"@local",
-		"GIT_COMMITTER_NAME="+author, "GIT_COMMITTER_EMAIL="+author+"@local")
+		"GIT_AUTHOR_NAME="+author, "GIT_AUTHOR_EMAIL="+identEmail(author),
+		"GIT_COMMITTER_NAME="+author, "GIT_COMMITTER_EMAIL="+identEmail(author))
 	run := func(args ...string) (string, error) {
 		cmd := exec.Command("git", args...)
 		cmd.Dir = dir
@@ -248,7 +248,20 @@ func MergeBranch(dir, base, head, method, author string) (string, error) {
 	if baseSHA == "" || headSHA == "" {
 		return "", fmt.Errorf("branch not found (base=%q head=%q)", base, head)
 	}
-	// Try fast-forward first.
+	// Squash always creates a single commit on top of base (even when the head
+	// could be fast-forwarded), matching GitHub's squash merge semantics.
+	if method == "squash" {
+		msg := "Squash branch '" + head + "' into '" + base + "'"
+		sha, err := commitTreeOnBase(dir, baseSHA, headSHA, msg, author)
+		if err != nil {
+			return "", err
+		}
+		if _, err := git(dir, author, "update-ref", "refs/heads/"+base, sha, baseSHA); err != nil {
+			return "", err
+		}
+		return sha, nil
+	}
+	// Try fast-forward first (merge/rebase-ff).
 	if ok, _ := isAncestor(dir, baseSHA, headSHA); ok {
 		if _, err := git(dir, author, "update-ref", "refs/heads/"+base, headSHA, baseSHA); err != nil {
 			return "", err
@@ -284,4 +297,31 @@ func isAncestor(dir, anc, desc string) (bool, error) {
 		return true, nil
 	}
 	return false, nil
+}
+
+// identEmail is the canonical email for a local subaccount identity.
+func identEmail(login string) string {
+	if login == "maintainer" || login == "system" {
+		return login + "@local"
+	}
+	return login + "@github-proxy.local"
+}
+
+// commitTreeOnBase merges headSHA into baseSHA's tree and creates a single
+// commit with baseSHA as its only parent.
+func commitTreeOnBase(dir, baseSHA, headSHA, msg, author string) (string, error) {
+	tree, err := git(dir, author, "merge-tree", "--write-tree", baseSHA, headSHA)
+	if err != nil {
+		return "", fmt.Errorf("merge conflict: %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(tree), "\n")
+	tree = strings.TrimSpace(lines[0])
+	if (len(lines) > 1 && strings.HasPrefix(tree, "CONFLICT")) || len(tree) != 40 {
+		return "", fmt.Errorf("merge conflict")
+	}
+	sha, err := git(dir, author, "commit-tree", tree, "-p", baseSHA, "-m", msg)
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(sha), nil
 }

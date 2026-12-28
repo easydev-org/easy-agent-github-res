@@ -364,3 +364,70 @@ func (s *Store) DeleteRepo(owner, name string) {
 	s.DB.Exec(`DELETE FROM counters WHERE owner=? AND name=?`, owner, name)
 	s.DB.Exec(`DELETE FROM watches WHERE resource_id=?`, "github.repo/"+owner+"/"+name)
 }
+
+// DisableSubaccount disables or re-enables a subaccount (token immediately
+// stops working / starts working again).
+func (s *Store) DisableSubaccount(login string, disabled bool) error {
+	v := 0
+	if disabled {
+		v = 1
+	}
+	res, err := s.DB.Exec(`UPDATE subaccounts SET disabled=? WHERE login=?`, v, login)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return fmt.Errorf("subaccount %q not found", login)
+	}
+	return nil
+}
+
+// RotateSubaccountToken issues a new token for a subaccount and returns it.
+func (s *Store) RotateSubaccountToken(login string) (string, error) {
+	tok := NewToken()
+	res, err := s.DB.Exec(`UPDATE subaccounts SET token=? WHERE login=?`, tok, login)
+	if err != nil {
+		return "", err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return "", fmt.Errorf("subaccount %q not found", login)
+	}
+	return tok, nil
+}
+
+// DeleteSubaccount removes a subaccount; its token stops working immediately.
+func (s *Store) DeleteSubaccount(login string) error {
+	res, err := s.DB.Exec(`DELETE FROM subaccounts WHERE login=?`, login)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return fmt.Errorf("subaccount %q not found", login)
+	}
+	return nil
+}
+
+// SubaccountHasRepoAccess applies the optional per-subaccount scope. A scope
+// is a comma-separated list of patterns: "" or "*" = all repos; otherwise
+// entries of the form "owner/name", "owner/*" or "repo:owner/name".
+func SubaccountHasRepoAccess(scope, owner, name string) bool {
+	scope = strings.TrimSpace(scope)
+	if scope == "" || scope == "*" {
+		return true
+	}
+	full := owner + "/" + name
+	for _, raw := range strings.Split(scope, ",") {
+		pat := strings.TrimSpace(raw)
+		pat = strings.TrimPrefix(pat, "repo:")
+		if pat == "" {
+			continue
+		}
+		if pat == "*" || pat == full {
+			return true
+		}
+		if strings.HasSuffix(pat, "/*") && strings.HasPrefix(full, strings.TrimSuffix(pat, "*")) {
+			return true
+		}
+	}
+	return false
+}

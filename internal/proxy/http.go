@@ -113,7 +113,8 @@ func (s *Server) repoSub(sub *Subaccount, owner, name string) *Subaccount {
 func (s *Server) api(w http.ResponseWriter, r *http.Request) {
 	sub, err := s.auth(r)
 	if err != nil {
-		if r.Method == http.MethodGet {
+		provided := r.Header.Get("Authorization") != "" || r.Header.Get("X-Token") != "" || r.URL.Query().Get("token") != ""
+		if r.Method == http.MethodGet && !provided {
 			// anonymous "tourist": read-only visibility into public proxy repos
 			sub = &Subaccount{Login: "anonymous", Role: "tourist", Account: "", Scope: ""}
 		} else {
@@ -129,6 +130,16 @@ func (s *Server) api(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, map[string]any{"current_user_url": s.host + "/api/v3/user"})
 	case p == "/user" && r.Method == http.MethodGet:
 		s.hUser(w, sub)
+	case p == "/users" && r.Method == http.MethodGet:
+		writeJSON(w, 200, []map[string]any{})
+	case len(parts) == 2 && parts[0] == "orgs" && r.Method == http.MethodGet:
+		var n int
+		_ = s.st.DB.QueryRow(`SELECT COUNT(*) FROM subaccounts WHERE account=?`, parts[1]).Scan(&n)
+		if n == 0 {
+			writeErr(w, 404, "unsupported by github-proxy: unknown organization "+parts[1])
+			return
+		}
+		writeJSON(w, 200, map[string]any{"login": parts[1], "id": 1, "type": "Organization", "name": parts[1]})
 	case p == "/auth/token" && r.Method == http.MethodGet:
 		writeJSON(w, 200, map[string]any{"token": cfgToken(r)})
 	case p == "/rate_limit":
@@ -148,7 +159,7 @@ func (s *Server) api(w http.ResponseWriter, r *http.Request) {
 	case len(parts) >= 2 && parts[0] == "search":
 		s.hSearch(w, r, sub, parts[1])
 	default:
-		writeErr(w, 404, "not found: "+p)
+		writeErr(w, 404, "unsupported by github-proxy: "+r.Method+" "+p)
 	}
 }
 
@@ -206,7 +217,7 @@ func (s *Server) hOrgRepos(w http.ResponseWriter, r *http.Request, sub *Subaccou
 		if body.DefaultBranch == "" {
 			body.DefaultBranch = "main"
 		}
-		if err := s.st.Seed(org, body.Name, body.DefaultBranch, body.Description, body.Protected...); err != nil {
+		if err := s.st.SeedSourceAs(org, body.Name, body.DefaultBranch, body.Description, "local", sub.Login, body.Protected...); err != nil {
 			writeErr(w, 422, err.Error())
 			return
 		}
@@ -235,6 +246,11 @@ func (s *Server) hRepo(w http.ResponseWriter, r *http.Request, sub *Subaccount, 
 	// whitelist policy: non-whitelisted repos only allow watcher/tourist.
 	// (repos created via the proxy or listed in the whitelist keep their role)
 	sub = s.repoSub(sub, owner, name)
+	// scope policy: a token scoped to specific repos/orgs cannot even read others.
+	if sub.Role != "tourist" && !SubaccountHasRepoAccess(sub.Scope, owner, name) {
+		writeErr(w, 404, "repository not found")
+		return
+	}
 	if len(rest) == 0 {
 		if r.Method == http.MethodDelete {
 			if roleLevel(sub.Role) < 30 {
@@ -300,7 +316,7 @@ func (s *Server) hRepo(w http.ResponseWriter, r *http.Request, sub *Subaccount, 
 		}
 		writeJSON(w, 200, out)
 	default:
-		writeErr(w, 404, "not found: "+sub2)
+		writeErr(w, 404, "unsupported by github-proxy: "+sub2)
 	}
 }
 
@@ -1237,6 +1253,58 @@ func (s *Server) admin(w http.ResponseWriter, r *http.Request) {
 	}
 	p := strings.TrimPrefix(r.URL.Path, "/admin")
 	switch {
+	case strings.HasPrefix(p, "/subaccounts/") && len(p) > len("/subaccounts/"):
+		login := strings.TrimPrefix(p, "/subaccounts/")
+		switch r.Method {
+		case http.MethodPatch:
+			var b struct {
+				Disabled *bool  `json:"disabled"`
+				Role     string `json:"role"`
+				Scope    string `json:"scope"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&b)
+			if b.Disabled != nil {
+				if err := s.st.DisableSubaccount(login, *b.Disabled); err != nil {
+					writeErr(w, 404, err.Error())
+					return
+				}
+			}
+			if b.Role != "" {
+				if b.Role != "maintainer" && b.Role != "developer" && b.Role != "watcher" {
+					writeErr(w, 422, "invalid role")
+					return
+				}
+				_, _ = s.st.DB.Exec(`UPDATE subaccounts SET role=? WHERE login=?`, b.Role, login)
+			}
+			if b.Scope != "" {
+				_, _ = s.st.DB.Exec(`UPDATE subaccounts SET scope=? WHERE login=?`, b.Scope, login)
+			}
+			sub, err := s.st.SubaccountByTokenOrLogin(login)
+			if err != nil {
+				writeErr(w, 404, "subaccount not found")
+				return
+			}
+			writeJSON(w, 200, sub)
+		case http.MethodDelete:
+			if err := s.st.DeleteSubaccount(login); err != nil {
+				writeErr(w, 404, err.Error())
+				return
+			}
+			writeJSON(w, 200, map[string]any{"ok": true})
+		default:
+			writeErr(w, 405, "method not allowed")
+		}
+	case p == "/rotate-token" && r.Method == http.MethodPost:
+		var b struct {
+			Login string `json:"login"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&b)
+		tok, err := s.st.RotateSubaccountToken(b.Login)
+		if err != nil {
+			writeErr(w, 404, err.Error())
+			return
+		}
+		writeJSON(w, 200, map[string]any{"login": b.Login, "token": tok})
 	case p == "/accounts" && r.Method == http.MethodPost:
 		var b struct {
 			Name        string `json:"name"`
@@ -1295,7 +1363,7 @@ func (s *Server) admin(w http.ResponseWriter, r *http.Request) {
 		if b.DefaultBranch == "" {
 			b.DefaultBranch = "main"
 		}
-		if err := s.st.SeedSource(b.Owner, b.Name, b.DefaultBranch, b.Description, b.Source, b.Protected...); err != nil {
+		if err := s.st.SeedSourceAs(b.Owner, b.Name, b.DefaultBranch, b.Description, b.Source, "admin", b.Protected...); err != nil {
 			writeErr(w, 500, err.Error())
 			return
 		}
@@ -1351,6 +1419,26 @@ func (s *Server) admin(w http.ResponseWriter, r *http.Request) {
 		default:
 			writeErr(w, 405, "method not allowed")
 		}
+	case p == "/upstream" && r.Method == http.MethodPost:
+		var b struct {
+			Owner string `json:"owner"`
+			Name  string `json:"name"`
+			URL   string `json:"url"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&b)
+		if b.Owner == "" || b.Name == "" {
+			writeErr(w, 422, "owner and name required")
+			return
+		}
+		if _, err := s.st.Repo2(b.Owner, b.Name); err != nil {
+			writeErr(w, 404, err.Error())
+			return
+		}
+		if _, err := s.st.DB.Exec(`UPDATE repos SET source='mirror', upstream_url=? WHERE owner=? AND name=?`, strings.TrimSpace(b.URL), b.Owner, b.Name); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+		writeJSON(w, 200, map[string]any{"ok": true, "upstream_url": b.URL})
 	case p == "/repos" && r.Method == http.MethodDelete:
 		owner, name := r.URL.Query().Get("owner"), r.URL.Query().Get("name")
 		if owner == "" || name == "" {
@@ -1426,8 +1514,45 @@ func (s *Server) admin(w http.ResponseWriter, r *http.Request) {
 		if deleting {
 			_, _ = s.st.DB.Exec(`DELETE FROM branches_owner WHERE owner=? AND name=? AND branch=?`, b.Owner, b.Name, branch)
 		}
-		s.st.emitEvent("github.repo", "github.repo/"+b.Owner+"/"+b.Name, "branch_pushed",
-			map[string]any{"branch": branch, "after_sha": b.NewSHA, "before_sha": b.OldSHA, "actor": b.Login})
+		writeJSON(w, 200, map[string]any{"ok": true})
+	case p == "/hook/post-receive" && r.Method == http.MethodPost:
+		var b struct {
+			Owner  string `json:"owner"`
+			Name   string `json:"name"`
+			Ref    string `json:"ref"`
+			OldSHA string `json:"old"`
+			NewSHA string `json:"new"`
+			Login  string `json:"login"`
+			Role   string `json:"role"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&b)
+		if b.Owner == "" || b.Name == "" || !strings.HasPrefix(b.Ref, "refs/") {
+			writeJSON(w, 200, map[string]any{"ok": true})
+			return
+		}
+		ev := "ref_updated"
+		payload := map[string]any{"ref": b.Ref, "after_sha": b.NewSHA, "before_sha": b.OldSHA, "actor": b.Login}
+		if strings.HasPrefix(b.Ref, "refs/heads/") {
+			br := strings.TrimPrefix(b.Ref, "refs/heads/")
+			ev = "branch_pushed"
+			payload["branch"] = br
+			if strings.Trim(b.OldSHA, "0") == "" && strings.Trim(b.NewSHA, "0") != "" {
+				s.st.SetBranchOwner(b.Owner, b.Name, br, b.Login)
+			}
+			if strings.Trim(b.NewSHA, "0") == "" {
+				_, _ = s.st.DB.Exec(`DELETE FROM branches_owner WHERE owner=? AND name=? AND branch=?`, b.Owner, b.Name, br)
+			}
+		} else if strings.HasPrefix(b.Ref, "refs/tags/") {
+			ev = "tag_pushed"
+			payload["tag"] = strings.TrimPrefix(b.Ref, "refs/tags/")
+		}
+		s.st.emitEvent("github.repo", "github.repo/"+b.Owner+"/"+b.Name, ev, payload)
+		var upstream string
+		_ = s.st.DB.QueryRow(`SELECT upstream_url FROM repos WHERE owner=? AND name=?`, b.Owner, b.Name).Scan(&upstream)
+		if upstream != "" && strings.HasPrefix(b.Ref, "refs/") {
+			_, _ = s.st.DB.Exec(`INSERT INTO outbox(kind,payload_json,created_at) VALUES('push',?,?)`,
+				fmt.Sprintf(`{"owner":%q,"name":%q,"ref":%q,"old":%q,"new":%q}`, b.Owner, b.Name, b.Ref, b.OldSHA, b.NewSHA), nowRFC())
+		}
 		writeJSON(w, 200, map[string]any{"ok": true})
 	default:
 		writeErr(w, 404, "not found")
@@ -1474,16 +1599,23 @@ func (s *Server) gitHTTP(w http.ResponseWriter, r *http.Request) {
 	sub, err := s.authGit(r)
 	receive := strings.HasSuffix(rest, "git-receive-pack") || strings.HasSuffix(rest, "git-receive-pack/")
 	if err != nil {
-		// anonymous "tourist": read-only Git access (clone/fetch: info/refs + git-upload-pack)
-		if !receive {
+		_, _, hasBasic := r.BasicAuth()
+		provided := hasBasic || r.Header.Get("Authorization") != ""
+		// anonymous "tourist": read-only Git access (clone/fetch) when no
+		// credentials were sent; a bad/disabled token is rejected outright.
+		if !receive && !provided {
 			sub = &Subaccount{Login: "anonymous", Role: "tourist"}
 		} else {
 			w.Header().Set("WWW-Authenticate", `Basic realm="lgh"`)
-			writeErr(w, 401, "authentication required for push (username ignored, password=subaccount token)")
+			writeErr(w, 401, "authentication failed (username ignored, password=subaccount token)")
 			return
 		}
 	}
 	sub = s.repoSub(sub, owner, name)
+	if sub.Role != "tourist" && !SubaccountHasRepoAccess(sub.Scope, owner, name) {
+		writeErr(w, 404, "repository not found")
+		return
+	}
 	// receive-pack requires developer+
 	if receive {
 		if roleLevel(sub.Role) < 20 {
@@ -1493,7 +1625,7 @@ func (s *Server) gitHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	// Pre-receive hook runs inside git-http-backend and receives the pushing
 	// identity via the per-request CGI environment (never process-global env).
-	_ = InstallHook(s.st.RepoDir(owner, name), s.host+"/admin/hook/pre-receive", s.adminToken)
+	_ = InstallHook(s.st.RepoDir(owner, name), s.host+"/admin/hook", s.adminToken)
 	// The hook has no server-side state: the per-request identity is passed
 	// via CGI env vars to git-http-backend, so concurrent pushes cannot mix.
 	h := &cgi.Handler{

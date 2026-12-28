@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
@@ -27,6 +28,7 @@ type Worker struct {
 	poll     time.Duration
 	interval time.Duration
 	client   *http.Client
+	proxyURL string
 	log      *slog.Logger
 }
 
@@ -63,10 +65,13 @@ func NewWorker(st *Store, opt WorkerOptions) *Worker {
 		tr.Proxy = http.ProxyFromEnvironment
 	}
 	return &Worker{st: st, token: opt.Token, apiBase: strings.TrimRight(opt.APIBase, "/"), poll: opt.Poll,
-		interval: opt.Every, client: &http.Client{Timeout: 30 * time.Second, Transport: tr}, log: opt.Log}
+		interval: opt.Every, client: &http.Client{Timeout: 30 * time.Second, Transport: tr}, proxyURL: opt.Proxy, log: opt.Log}
 }
 
 func (w *Worker) Run(ctx context.Context) {
+	// Process anything already queued before the first tick.
+	w.RequeueAwaitingRuns()
+	w.drainOutbox(ctx)
 	t := time.NewTicker(w.interval)
 	defer t.Stop()
 	lastPoll := time.Time{}
@@ -75,6 +80,7 @@ func (w *Worker) Run(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-t.C:
+			w.RequeueAwaitingRuns()
 			w.drainOutbox(ctx)
 			if w.token != "" && time.Since(lastPoll) >= w.poll {
 				w.syncRuns(ctx)
@@ -110,6 +116,8 @@ func (w *Worker) drainOutbox(ctx context.Context) {
 			err = w.dispatch(ctx, it.Payload)
 		case "cancel":
 			err = w.cancel(ctx, it.Payload)
+		case "push":
+			err = w.pushToUpstream(ctx, it.Payload)
 		default:
 			err = nil
 		}
@@ -272,12 +280,14 @@ func (w *Worker) findRun(ctx context.Context, tok, owner, name, wf, branch strin
 		} `json:"workflow_runs"`
 	}
 	_ = json.NewDecoder(resp.Body).Decode(&out)
-	want := wf
-	if !strings.Contains(want, "/") {
-		want = ".github/workflows/" + strings.TrimSuffix(strings.TrimSuffix(wf, ".yml"), ".yaml") + ".yml"
+	stem := strings.TrimSuffix(strings.TrimSuffix(wf, ".yml"), ".yaml")
+	want := ".github/workflows/" + stem
+	if strings.Contains(wf, "/") {
+		want = strings.TrimSuffix(strings.TrimSuffix(wf, ".yml"), ".yaml")
 	}
 	for _, r := range out.WorkflowRuns {
-		if r.Path == want && (r.HeadBranch == branch || branch == "") {
+		rp := strings.TrimSuffix(strings.TrimSuffix(r.Path, ".yml"), ".yaml")
+		if rp == want && (r.HeadBranch == branch || branch == "") {
 			return r.ID
 		}
 	}
@@ -409,5 +419,88 @@ func (w *Worker) fetchLogs(ctx context.Context, tok, owner, name string, localID
 		_, _ = w.st.DB.Exec(`INSERT INTO action_logs(run_id,job_id,path,size,sha256,fetched_at) VALUES(?,?,?,?,?,?)
 			ON CONFLICT(run_id,job_id) DO UPDATE SET path=excluded.path,size=excluded.size,sha256=excluded.sha256,fetched_at=excluded.fetched_at`,
 			localID, j.id, p, len(data), hex.EncodeToString(sum[:]), nowRFC())
+	}
+}
+
+// pushToUpstream mirrors a ref update (and the commit graph behind it) to the
+// configured upstream GitHub repository. It is queued by post-receive when
+// repos.upstream_url is set, so pushes on the proxy trigger real GitHub
+// workflows (push event) on the mirrored repo.
+func (w *Worker) pushToUpstream(ctx context.Context, payload string) error {
+	var p struct {
+		Owner string `json:"owner"`
+		Name  string `json:"name"`
+		Ref   string `json:"ref"`
+		Old   string `json:"old"`
+		New   string `json:"new"`
+	}
+	if err := json.Unmarshal([]byte(payload), &p); err != nil {
+		return err
+	}
+	var upstream string
+	_ = w.st.DB.QueryRow(`SELECT upstream_url FROM repos WHERE owner=? AND name=?`, p.Owner, p.Name).Scan(&upstream)
+	if upstream == "" || !strings.HasPrefix(p.Ref, "refs/heads/") {
+		return nil
+	}
+	tok := w.accountToken(p.Owner)
+	if tok == "" {
+		return fmt.Errorf("no github token for account %q; cannot mirror push to upstream", p.Owner)
+	}
+	// "https://github.com/<owner>/<repo>" -> "https://x-access-token:<tok>@github.com/<owner>/<repo>.git"
+	u := strings.TrimSuffix(strings.TrimSpace(upstream), "/")
+	if !strings.HasSuffix(u, ".git") {
+		u += ".git"
+	}
+	authURL := u
+	if strings.HasPrefix(u, "https://") {
+		authURL = "https://x-access-token:" + tok + "@" + strings.TrimPrefix(u, "https://")
+	}
+	ref := p.Ref
+	args := []string{"push", authURL, p.New + ":" + ref}
+	if strings.Trim(p.New, "0") == "" {
+		args = []string{"push", authURL, ":" + ref}
+	}
+	cmd := exec.CommandContext(ctx, "git", args...)
+	cmd.Dir = w.st.RepoDir(p.Owner, p.Name)
+	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
+	if w.proxyURL != "" {
+		cmd.Env = append(cmd.Env, "HTTPS_PROXY="+w.proxyURL, "HTTP_PROXY="+w.proxyURL)
+	}
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("mirror push %s: %v: %s", ref, err, strings.TrimSpace(string(out)))
+	}
+	w.st.emitEvent("github.repo", "github.repo/"+p.Owner+"/"+p.Name, "upstream_pushed",
+		map[string]any{"ref": ref, "sha": p.New})
+	return nil
+}
+
+// RequeueAwaitingRuns moves runs that were queued while no GitHub token was
+// configured back into the dispatch queue once a token is available.
+func (w *Worker) RequeueAwaitingRuns() {
+	// Only accounts with a real token can dispatch.
+	rows, err := w.st.DB.Query(`SELECT id,owner,name,workflow,ref FROM action_runs WHERE sync_state='awaiting_github_token'`)
+	if err != nil {
+		return
+	}
+	type row struct {
+		id                   int64
+		owner, name, wf, ref string
+	}
+	var list []row
+	for rows.Next() {
+		var r row
+		if rows.Scan(&r.id, &r.owner, &r.name, &r.wf, &r.ref) == nil {
+			list = append(list, r)
+		}
+	}
+	rows.Close()
+	for _, r := range list {
+		if w.accountToken(r.owner) == "" {
+			continue
+		}
+		_, _ = w.st.DB.Exec(`UPDATE action_runs SET sync_state='pending_dispatch', sync_error='' WHERE id=?`, r.id)
+		_, _ = w.st.DB.Exec(`INSERT INTO outbox(kind,payload_json,created_at) VALUES('dispatch',?,?)`,
+			fmt.Sprintf(`{"run_id":%d,"owner":%q,"name":%q,"workflow":%q,"ref":%q}`, r.id, r.owner, r.name, r.wf, r.ref), nowRFC())
 	}
 }

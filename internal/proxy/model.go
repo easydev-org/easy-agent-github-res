@@ -102,7 +102,13 @@ func (s *Store) Repo2(owner, name string) (Repo, error) {
 // SeedSource creates a repo with an explicit source ("local" = created via
 // proxy; "upstream"/"mirror" = external, subject to the whitelist policy).
 func (s *Store) SeedSource(owner, name, defaultBranch, description, source string, protected ...string) error {
-	if err := s.Seed(owner, name, defaultBranch, description, protected...); err != nil {
+	return s.SeedSourceAs(owner, name, defaultBranch, description, source, "", protected...)
+}
+
+// SeedSourceAs is SeedSource with an explicit creator (used as the identity of
+// the initial README commit).
+func (s *Store) SeedSourceAs(owner, name, defaultBranch, description, source, creator string, protected ...string) error {
+	if err := s.SeedAs(owner, name, defaultBranch, description, creator, protected...); err != nil {
 		return err
 	}
 	if source != "" && source != "local" {
@@ -114,8 +120,17 @@ func (s *Store) SeedSource(owner, name, defaultBranch, description, source strin
 
 // Seed creates a repo (and its bare git repository) with a default branch.
 func (s *Store) Seed(owner, name, defaultBranch, description string, protected ...string) error {
+	return s.SeedAs(owner, name, defaultBranch, description, "", protected...)
+}
+
+// SeedAs creates a repo whose initial commit is authored by creator (defaults
+// to "maintainer" when empty).
+func (s *Store) SeedAs(owner, name, defaultBranch, description, creator string, protected ...string) error {
 	if defaultBranch == "" {
 		defaultBranch = "main"
+	}
+	if creator == "" {
+		creator = "maintainer"
 	}
 	prot, _ := json.Marshal(append([]string(nil), protected...))
 	var existing string
@@ -129,7 +144,7 @@ func (s *Store) Seed(owner, name, defaultBranch, description string, protected .
 		owner, name, defaultBranch, description, string(prot)); err != nil {
 		return err
 	}
-	return InitRepo(s.RepoDir(owner, name), defaultBranch, "maintainer", description)
+	return InitRepo(s.RepoDir(owner, name), defaultBranch, creator, description)
 }
 
 func (s *Store) repoProtected(owner, name string) map[string][]string {

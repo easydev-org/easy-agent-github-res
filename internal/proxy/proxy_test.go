@@ -266,7 +266,7 @@ func TestGitSmartHTTP(t *testing.T) {
 	runGit := func(dir string, args ...string) string {
 		cmd := exec.Command("git", args...)
 		cmd.Dir = dir
-		cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@t", "GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@t")
+		cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "GIT_AUTHOR_NAME=alice", "GIT_AUTHOR_EMAIL=alice@github-proxy.local", "GIT_COMMITTER_NAME=alice", "GIT_COMMITTER_EMAIL=alice@github-proxy.local")
 		o, err := cmd.CombinedOutput()
 		if err != nil {
 			t.Fatalf("git %v: %v\n%s", args, err, o)
@@ -410,7 +410,7 @@ func TestWhitelistGitPush(t *testing.T) {
 	runGit := func(dir string, args ...string) string {
 		cmd := exec.Command("git", args...)
 		cmd.Dir = dir
-		cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@t", "GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@t")
+		cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "GIT_AUTHOR_NAME=bob", "GIT_AUTHOR_EMAIL=bob@github-proxy.local", "GIT_COMMITTER_NAME=bob", "GIT_COMMITTER_EMAIL=bob@github-proxy.local")
 		o, err := cmd.CombinedOutput()
 		if err != nil {
 			t.Fatalf("git %v: %v\n%s", args, err, o)
@@ -454,7 +454,7 @@ func TestPushHookEnforced(t *testing.T) {
 	runGit := func(dir string, args ...string) (string, error) {
 		cmd := exec.Command("git", args...)
 		cmd.Dir = dir
-		cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@t", "GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@t")
+		cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "GIT_AUTHOR_NAME=bob", "GIT_AUTHOR_EMAIL=bob@github-proxy.local", "GIT_COMMITTER_NAME=bob", "GIT_COMMITTER_EMAIL=bob@github-proxy.local")
 		o, err := cmd.CombinedOutput()
 		return string(o), err
 	}
@@ -466,7 +466,7 @@ func TestPushHookEnforced(t *testing.T) {
 	}
 	repo := filepath.Join(work, "r")
 	runGit(repo, "config", "user.name", "bob")
-	runGit(repo, "config", "user.email", "bob@t")
+	runGit(repo, "config", "user.email", "bob@github-proxy.local")
 	// 1. direct push to protected main is rejected by the installed pre-receive hook
 	if err := os.WriteFile(filepath.Join(repo, "a.txt"), []byte("a\n"), 0644); err != nil {
 		t.Fatal(err)
@@ -587,5 +587,126 @@ func TestGraphQLCreateRepoPermissions(t *testing.T) {
 	}
 	if _, err := e.st.Repo2("partners", "shared"); err != nil {
 		t.Fatalf("repo partners/shared missing: %v", err)
+	}
+}
+
+func TestScopeAndTokenLifecycle(t *testing.T) {
+	e := newTestEnv(t)
+	tok := e.subaccount("acme", "bob", "developer")
+	// restrict bob's scope to acme/one
+	req, _ := http.NewRequest("PATCH", e.http.URL+"/admin/subaccounts/bob", strings.NewReader(`{"scope":"repo:acme/one"}`))
+	req.Header.Set("X-Admin-Token", e.admin)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("patch subaccount = %d", resp.StatusCode)
+	}
+	e.st.Seed("acme", "one", "main", "")
+	e.st.Seed("acme", "two", "main", "")
+	if code, _ := e.api(tok, "GET", "/repos/acme/one", nil); code != 200 {
+		t.Fatalf("in-scope repo = %d, want 200", code)
+	}
+	if code, _ := e.api(tok, "GET", "/repos/acme/two", nil); code != 404 {
+		t.Fatalf("out-of-scope repo = %d, want 404", code)
+	}
+	// disable blocks token
+	e.adminReq("PATCH", "/subaccounts/bob", map[string]any{"disabled": true})
+	if code, _ := e.api(tok, "GET", "/repos/acme/one", nil); code != 401 {
+		t.Fatalf("disabled token = %d, want 401", code)
+	}
+	e.adminReq("PATCH", "/subaccounts/bob", map[string]any{"disabled": false})
+	if code, _ := e.api(tok, "GET", "/repos/acme/one", nil); code != 200 {
+		t.Fatalf("re-enabled token = %d, want 200", code)
+	}
+	// rotate invalidates old token
+	code, out := e.adminReq("POST", "/rotate-token", map[string]any{"login": "bob"})
+	if code != 200 {
+		t.Fatalf("rotate: %d %v", code, out)
+	}
+	newTok := out["token"].(string)
+	if code, _ := e.api(tok, "GET", "/repos/acme/one", nil); code != 401 {
+		t.Fatalf("old token after rotate = %d, want 401", code)
+	}
+	if code, _ := e.api(newTok, "GET", "/repos/acme/one", nil); code != 200 {
+		t.Fatalf("new token = %d, want 200", code)
+	}
+	// delete invalidates
+	e.adminReq("DELETE", "/subaccounts/bob", nil)
+	if code, _ := e.api(newTok, "GET", "/repos/acme/one", nil); code != 401 {
+		t.Fatalf("deleted token = %d, want 401", code)
+	}
+}
+
+func TestInitialCommitIdentityAndSquashMerge(t *testing.T) {
+	e := newTestEnv(t)
+	alice := e.subaccount("acme", "alice", "maintainer")
+	// repo created via REST gets initial commit authored by subaccount
+	code, _ := e.api(alice, "POST", "/orgs/acme/repos", map[string]any{"name": "ident"})
+	if code != 201 {
+		t.Fatalf("create repo = %d", code)
+	}
+	out, err := exec.Command("git", "-C", e.st.RepoDir("acme", "ident"), "log", "-1", "--format=%an <%ae>").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.TrimSpace(string(out)); got != "alice <alice@github-proxy.local>" {
+		t.Fatalf("initial commit identity = %q", got)
+	}
+	// squash merge: two commits on feature -> one commit on main
+	if _, err := e.st.PushCommitsAs("acme", "ident", "main", "c1", []FileChange{{Path: "a.txt", Content: "1"}}, "alice"); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.st.CreateBranch("acme", "ident", "feat", ""); err != nil {
+		t.Fatal(err)
+	}
+	// CreateBranch defaults to default branch, need commit on feat
+	if _, err := e.st.PushCommitsAs("acme", "ident", "feat", "f1", []FileChange{{Path: "b.txt", Content: "2"}}, "alice"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.st.PushCommitsAs("acme", "ident", "feat", "f2", []FileChange{{Path: "c.txt", Content: "3"}}, "alice"); err != nil {
+		t.Fatal(err)
+	}
+	baseBefore, _ := exec.Command("git", "-C", e.st.RepoDir("acme", "ident"), "rev-list", "--count", "main").Output()
+	pr, err := e.st.CreatePRAs("acme", "ident", NewPR{Head: "feat", Base: "main", Title: "squash me"}, "alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	merged, err := e.st.MergePRAs("acme", "ident", pr.Number, "squash", "alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	baseAfter, _ := exec.Command("git", "-C", e.st.RepoDir("acme", "ident"), "rev-list", "--count", "main").Output()
+	if strings.TrimSpace(string(baseBefore)) == strings.TrimSpace(string(baseAfter)) {
+		t.Fatalf("squash should add exactly one commit (before=%s after=%s)", baseBefore, baseAfter)
+	}
+	if n := strings.TrimSpace(string(baseAfter)); n != "3" { // Initial + c1 + squash
+		t.Fatalf("main commit count after squash = %s, want 3", n)
+	}
+	if merged.State != "merged" || merged.MergedBy != "alice" {
+		t.Fatalf("merged = %+v", merged)
+	}
+}
+
+func TestUnsupportedActionIsExplicit(t *testing.T) {
+	e := newTestEnv(t)
+	tok := e.subaccount("acme", "alice", "maintainer")
+	e.st.Seed("acme", "demo", "main", "")
+	// an unimplemented REST path returns an explicit unsupported message
+	code, body := e.rawAPI(tok, "GET", "/repos/acme/demo/bogus", nil)
+	if code != 404 || !strings.Contains(body, "unsupported by github-proxy") {
+		t.Fatalf("bogus endpoint = %d %s", code, body)
+	}
+	// an unimplemented GraphQL query returns UNSUPPORTED
+	resp, err := http.Post(e.http.URL+"/api/graphql", "application/json", strings.NewReader(`{"query":"query { somethingUnknown { x } }"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	b, _ := io.ReadAll(resp.Body)
+	if !strings.Contains(string(b), "UNSUPPORTED") {
+		t.Fatalf("graphql unsupported = %s", b)
 	}
 }
