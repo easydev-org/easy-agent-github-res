@@ -85,7 +85,7 @@ func New(opt Options) *Service {
 	svc.Roles(RepoType, map[string]arp.Role{
 		"maintainer": {Level: 30, Description: "listen to all events; merge PRs, create/delete tags, run actions, delete branches; cannot push protected branches and cannot modify other owners' branches"},
 		"developer":  {Level: 20, Description: "covers watcher; create/own non-protected branches, open/comment/manage own PRs, run actions, watch own objects + protected branch/tag events; cannot tag, push protected branches, merge"},
-		"watcher":    {Level: 10, Description: "read-only; watches protected branch updates, new tags and protection changes"},
+		"watcher":    {Level: 10, Description: "read-only; only observes releases (tag_created/tag_pushed)"},
 	})
 	svc.Resource(arp.ResourceType{Type: BranchType, Stateful: true, ParentType: RepoType,
 		Description: "A branch resource (github.branch/<owner>/<repo>/<branch>). Granted to its creator; only the grant holder pushes it."})
@@ -389,8 +389,7 @@ type WatchRemoveArgs struct {
 
 var allowedEvents = map[string]map[string]bool{
 	"watcher": {
-		"protected_branch_updated": true, "tag_created": true, "tag_pushed": true,
-		"branch_protection_changed": true,
+		"tag_created": true, "tag_pushed": true,
 	},
 	"developer": {
 		"protected_branch_updated": true, "tag_created": true, "tag_pushed": true, "branch_protection_changed": true,

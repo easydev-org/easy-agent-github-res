@@ -64,11 +64,16 @@ func TestWatcherNotifications(t *testing.T) {
 	for _, ev := range evs {
 		got[ev]++
 	}
-	// Fixed role resources: all three roles get protected branch + tag events (once each).
-	for _, role := range []string{"watcher", "developer", "maintainer"} {
+	// Watcher only observes releases (tags); developer/maintainer also get protected branch updates.
+	for _, role := range []string{"developer", "maintainer"} {
 		if got["protected_branch_updated@github.repo/acme/demo#"+role] != 1 {
 			t.Fatalf("want one protected_branch_updated for #%s, got %v", role, evs)
 		}
+	}
+	if got["protected_branch_updated@github.repo/acme/demo#watcher"] != 0 {
+		t.Fatalf("watcher must only observe tags, got %v", evs)
+	}
+	for _, role := range []string{"watcher", "developer", "maintainer"} {
 		if got["tag_created@github.repo/acme/demo#"+role] != 1 {
 			t.Fatalf("want one tag_created for #%s, got %v", role, evs)
 		}
@@ -88,7 +93,7 @@ func TestWatcherNotifications(t *testing.T) {
 	for _, e := range evlist {
 		set[e.(string)] = true
 	}
-	if !set["protected_branch_updated"] || !set["tag_created"] || set["pr_opened"] || set["branch_pushed"] {
+	if !set["tag_created"] || !set["tag_pushed"] || set["protected_branch_updated"] || set["pr_opened"] || set["branch_pushed"] {
 		t.Fatalf("watcher fixed event set wrong: %v", evlist)
 	}
 	rp = srv.Dispatch(arp.Caller{}, "c3", "github.repo", "github.repo/acme/demo#watcher", "watch_add", []byte(`{"events":["pr_opened"]}`), "c3", 5000)
@@ -303,9 +308,20 @@ func TestRoleNotificationSets(t *testing.T) {
 	w := RoleEventSet("watcher")
 	d := RoleEventSet("developer")
 	m := RoleEventSet("maintainer")
+	// watcher: tags only (latest release signal)
+	for _, k := range []string{"tag_created", "tag_pushed"} {
+		if !w[k] {
+			t.Fatalf("watcher missing %s", k)
+		}
+	}
+	for _, k := range []string{"protected_branch_updated", "branch_protection_changed", "pr_opened"} {
+		if w[k] {
+			t.Fatalf("watcher must not have %s", k)
+		}
+	}
 	for _, k := range []string{"protected_branch_updated", "tag_created", "tag_pushed", "branch_protection_changed"} {
-		if !w[k] || !d[k] || !m[k] {
-			t.Fatalf("baseline event %s must be in all three roles", k)
+		if !d[k] || !m[k] {
+			t.Fatalf("baseline event %s must be in developer and maintainer", k)
 		}
 	}
 	// developer: PR/issue/repo metadata, but no admin actions, no raw branch events

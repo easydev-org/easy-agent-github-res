@@ -235,12 +235,10 @@ func (d *EventDispatcher) Drain(ctx context.Context) {
 func RoleEventSet(role string) map[string]bool {
 	switch role {
 	case "watcher":
-		// Read-only observer: only externally visible release / protection signals.
+		// Read-only observer: only cares about the latest release (tags).
 		return map[string]bool{
-			"protected_branch_updated":  true,
-			"tag_created":               true,
-			"tag_pushed":                true,
-			"branch_protection_changed": true,
+			"tag_created": true,
+			"tag_pushed":  true,
 		}
 	case "developer":
 		// Collaborator: protected/tag baselines + PR/issue collaboration + repo
