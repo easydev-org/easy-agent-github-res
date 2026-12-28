@@ -609,6 +609,26 @@ func (s *Server) graphql(w0 http.ResponseWriter, r *http.Request) {
 		s.gqlPRMutation(w, sub, q, vars)
 		return
 	}
+	// root search(type: ISSUE|PR, query: "label:bug repo:o/r state:open type:issue")
+	if strings.Contains(q, "search(type:") || strings.Contains(q, "search(") {
+		if strings.Contains(q, "query: $query") || strings.Contains(q, "SearchType") {
+			s.gqlSearch(w, sub, vars)
+			return
+		}
+	}
+	// gh pr edit metadata resolution: PullRequestProjectItems -> empty list
+	if strings.Contains(q, "PullRequestProjectItems") || strings.Contains(q, "projectItems(") {
+		owner, name, num, ok := parseObjID(strings.TrimPrefix(str("id"), "PR_"))
+		_ = owner
+		_ = name
+		_ = num
+		_ = ok
+		writeGraphQL(w, map[string]any{"repository": map[string]any{
+			"name": str("name"), "nameWithOwner": str("owner") + "/" + str("name"), "owner": map[string]any{"login": str("owner")},
+			"pullRequest": map[string]any{"projectItems": map[string]any{"nodes": []any{}, "pageInfo": map[string]any{"hasNextPage": false, "endCursor": nil}}},
+		}})
+		return
+	}
 	// repository lookup
 	if strings.Contains(q, "repository(") || strings.Contains(q, "Repository(") {
 		owner := str("owner")
@@ -1374,7 +1394,7 @@ func (s *Server) gqlPRMutation(w http.ResponseWriter, sub *Subaccount, q string,
 		}
 		s.st.emitEvent("github.repo", "github.repo/"+owner+"/"+name, "pr_merged", map[string]any{"number": num, "merged": true, "merge_sha": pr.MergeSHA, "base": pr.Base, "head": pr.Head, "actor": eff.Login})
 		writeGraphQL(w, map[string]any{"mergePullRequest": map[string]any{"pullRequest": map[string]any{"id": gqlPRID(owner, name, num), "number": num, "state": "MERGED", "merged": true, "mergeCommit": map[string]any{"oid": pr.MergeSHA}}}})
-	case strings.Contains(q, "closePullRequest("), strings.Contains(q, "updatePullRequest("):
+	case strings.Contains(q, "closePullRequest("):
 		owner, name, num, _, ok := s.resolvePRID(getS("pullRequestId"))
 		if !ok {
 			owner, name, num, _, ok = s.resolvePRID(getS("id"))
@@ -1391,14 +1411,47 @@ func (s *Server) gqlPRMutation(w http.ResponseWriter, sub *Subaccount, q string,
 			writeGraphQL(w, nil, gqlError{Message: "developer role required (and repo must be whitelisted)"})
 			return
 		}
-		p, err := s.st.ClosePR(owner, name, num)
-		if err != nil {
+		if _, err := s.st.ClosePR(owner, name, num); err != nil {
 			writeGraphQL(w, nil, gqlError{Message: err.Error()})
 			return
 		}
 		s.st.emitEvent("github.repo", "github.repo/"+owner+"/"+name, "pr_closed", map[string]any{"number": num, "merged": false, "actor": eff.Login})
-		writeGraphQL(w, map[string]any{"closePullRequest": map[string]any{"pullRequest": map[string]any{"id": gqlPRID(owner, name, num), "number": num, "state": "CLOSED"}},
-			"updatePullRequest": map[string]any{"pullRequest": map[string]any{"id": gqlPRID(owner, name, num), "number": num, "state": strings.ToUpper(p.State)}}})
+		writeGraphQL(w, map[string]any{"closePullRequest": map[string]any{"pullRequest": map[string]any{"id": gqlPRID(owner, name, num), "number": num, "state": "CLOSED"}}})
+	case strings.Contains(q, "updatePullRequest("):
+		owner, name, num, _, ok := s.resolvePRID(getS("pullRequestId"))
+		if !ok {
+			writeGraphQL(w, nil, gqlError{Message: "pull request not found"})
+			return
+		}
+		if extCheck(owner, name) {
+			return
+		}
+		eff := s.repoSub(sub, owner, name)
+		if roleLevel(eff.Role) < 20 {
+			writeGraphQL(w, nil, gqlError{Message: "developer role required (and repo must be whitelisted)"})
+			return
+		}
+		title, body := getS("title"), getS("body")
+		if base := getS("baseRefName"); base != "" {
+			// only allow changing base to an existing branch
+			prs, _ := s.st.PRs(owner, name)
+			for _, p := range prs {
+				if p.Number == num {
+					if RefSHA(s.st.RepoDir(owner, name), "refs/heads/"+base) == "" {
+						writeGraphQL(w, nil, gqlError{Message: "base branch " + base + " not found"})
+						return
+					}
+					_, _ = s.st.DB.Exec(`UPDATE prs SET base=?, updated_at=? WHERE owner=? AND name=? AND number=?`, base, nowRFC(), owner, name, num)
+				}
+			}
+		}
+		p, err := s.st.UpdatePR(owner, name, num, title, body)
+		if err != nil {
+			writeGraphQL(w, nil, gqlError{Message: err.Error()})
+			return
+		}
+		s.st.emitEvent("github.repo", "github.repo/"+owner+"/"+name, "pr_updated", map[string]any{"number": num, "title": p.Title, "actor": eff.Login})
+		writeGraphQL(w, map[string]any{"updatePullRequest": map[string]any{"pullRequest": map[string]any{"id": gqlPRID(owner, name, num), "number": num, "state": strings.ToUpper(p.State), "title": p.Title, "body": p.Body}}})
 	case strings.Contains(q, "reopenPullRequest("):
 		owner, name, num, _, ok := s.resolvePRID(getS("pullRequestId"))
 		if !ok {
@@ -1886,4 +1939,114 @@ func (s *Server) gqlCreateLinkedBranch(w http.ResponseWriter, sub *Subaccount, v
 	writeGraphQL(w, map[string]any{"createLinkedBranch": map[string]any{"linkedBranch": map[string]any{
 		"id": "LB_" + name, "ref": map[string]any{"name": name, "prefix": "refs/heads/", "target": map[string]any{"oid": RefSHA(s.st.RepoDir(owner, rname), "refs/heads/"+name)}},
 	}}})
+}
+
+// gqlSearch implements gh issue/pr list --label/--search (IssueSearch /
+// PullRequestSearch): query string is GitHub search syntax with repo: and
+// type: and label:/state:/is: terms. Only label and state filtering are honored.
+func (s *Server) gqlSearch(w http.ResponseWriter, sub *Subaccount, vars map[string]any) {
+	query, _ := vars["query"].(string)
+	var owner, name string
+	if v, ok := vars["owner"].(string); ok {
+		owner = v
+	}
+	if v, ok := vars["repo"].(string); ok {
+		name = v
+	}
+	typ, _ := vars["type"].(string)
+	isPR := strings.EqualFold(typ, "PR") || strings.Contains(strings.ToLower(query), "type:pr")
+	if owner == "" || name == "" {
+		// parse repo:owner/name from query
+		for _, f := range strings.Fields(query) {
+			if strings.HasPrefix(f, "repo:") {
+				p := strings.SplitN(strings.TrimPrefix(f, "repo:"), "/", 2)
+				if len(p) == 2 {
+					owner, name = p[0], p[1]
+				}
+			}
+		}
+	}
+	if _, err := s.st.Repo2(owner, name); err != nil {
+		writeGraphQL(w, map[string]any{"search": map[string]any{"issueCount": 0, "nodes": []any{}, "pageInfo": map[string]any{"hasNextPage": false, "endCursor": nil}}})
+		return
+	}
+	eff := s.repoSub(sub, owner, name)
+	// parse search terms
+	var labels []string
+	state := ""
+	for _, f := range strings.Fields(query) {
+		switch {
+		case strings.HasPrefix(f, "label:"):
+			labels = append(labels, strings.TrimPrefix(f, "label:"))
+		case strings.HasPrefix(f, "state:"):
+			state = strings.ToLower(strings.TrimPrefix(f, "state:"))
+		case f == "is:open":
+			state = "open"
+		case f == "is:closed":
+			state = "closed"
+		}
+	}
+	hasLabels := func(items []string) bool {
+		have := map[string]bool{}
+		for _, l := range items {
+			have[l] = true
+		}
+		for _, want := range labels {
+			if !have[want] {
+				return false
+			}
+		}
+		return true
+	}
+	var nodes []map[string]any
+	if isPR {
+		prs, _ := s.st.PRs(owner, name)
+		for _, p := range prs {
+			if state != "" && p.State != state && !(state == "closed" && p.State == "merged") {
+				continue
+			}
+			if lv := roleLevel(eff.Role); lv >= 20 && lv < 30 && p.Author != eff.Login && s.st.BranchOwner(owner, name, p.Head) != eff.Login {
+				continue
+			}
+			pobj := s.gqlPRObj(owner, name, p)
+			pobj["url"] = ""
+			nodes = append(nodes, pobj)
+		}
+	} else {
+		type ir struct {
+			n                       int
+			title, body, st, author string
+		}
+		rows, _ := s.st.DB.Query(`SELECT number,title,body,state,author FROM issues WHERE owner=? AND name=? ORDER BY number`, owner, name)
+		var list []ir
+		if rows != nil {
+			for rows.Next() {
+				var r ir
+				if rows.Scan(&r.n, &r.title, &r.body, &r.st, &r.author) == nil {
+					list = append(list, r)
+				}
+			}
+			rows.Close()
+		}
+		for _, r := range list {
+			if state != "" && r.st != state {
+				continue
+			}
+			labs := s.st.IssueLabels(owner, name, r.n)
+			if !hasLabels(labs) {
+				continue
+			}
+			obj := s.gqlIssueObj(owner, name, r.n, r.title, r.body, r.st, r.author)
+			obj["labels"] = s.gqlIssueLabels(owner, name, r.n)
+			nodes = append(nodes, obj)
+		}
+	}
+	if nodes == nil {
+		nodes = []map[string]any{}
+	}
+	writeGraphQL(w, map[string]any{"search": map[string]any{
+		"issueCount": len(nodes), "nodes": nodes,
+		"pageInfo": map[string]any{"hasNextPage": false, "endCursor": nil},
+	}, "repository": map[string]any{"name": name, "nameWithOwner": owner + "/" + name,
+		"owner": map[string]any{"login": owner}, "hasIssuesEnabled": true}})
 }

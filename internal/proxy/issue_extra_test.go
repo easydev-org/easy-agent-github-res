@@ -89,3 +89,63 @@ func TestIssueDeleteStatusDevelop(t *testing.T) {
 		t.Fatalf("external deleteIssue = %v", out)
 	}
 }
+
+func TestPRAditAndGraphQLSearch(t *testing.T) {
+	e := newTestEnv(t)
+	alice := e.subaccount("acme", "alice", "maintainer")
+	bob := e.subaccount("acme", "bob", "developer")
+	carol := e.subaccount("acme", "carol", "watcher")
+	e.api(alice, "POST", "/orgs/acme/repos", map[string]any{"name": "demo", "default_branch": "main"})
+	e.st.CreateBranch("acme", "demo", "feat", "")
+	e.st.CreateBranch("acme", "demo", "release", "")
+	e.api(bob, "POST", "/repos/acme/demo/pulls", map[string]any{"title": "old", "body": "b", "head": "feat", "base": "main"})
+	// pr edit (updatePullRequest mutation) by developer
+	q := `mutation UpdatePullRequest($input:UpdatePullRequestInput!){updatePullRequest(input:$input){pullRequest{id,number,state,title,body}}}`
+	out := gqlDo(t, e, bob, q, map[string]any{"input": map[string]any{"pullRequestId": "PR_YWNtZS9kZW1v_1", "title": "new", "body": "new body", "baseRefName": "release"}})
+	if errs, _ := out["errors"].([]any); len(errs) > 0 {
+		t.Fatalf("updatePullRequest failed: %v", out)
+	}
+	code, pr := e.api(alice, "GET", "/repos/acme/demo/pulls/1", nil)
+	if code != 200 || pr["title"] != "new" || pr["body"] != "new body" || pr["base"].(map[string]any)["ref"] != "release" {
+		t.Fatalf("pr after edit: %d %v", code, pr)
+	}
+	// watcher cannot edit
+	out = gqlDo(t, e, carol, q, map[string]any{"input": map[string]any{"pullRequestId": "PR_YWNtZS9kZW1v_1", "title": "x"}})
+	if errs, _ := out["errors"].([]any); len(errs) == 0 {
+		t.Fatal("watcher updatePullRequest should fail")
+	}
+	// base to non-existent branch rejected
+	out = gqlDo(t, e, bob, q, map[string]any{"input": map[string]any{"pullRequestId": "PR_YWNtZS9kZW1v_1", "baseRefName": "nope"}})
+	if errs, _ := out["errors"].([]any); len(errs) == 0 {
+		t.Fatal("updatePullRequest with missing base should fail")
+	}
+
+	// GraphQL search: label filter on issues
+	e.api(bob, "POST", "/repos/acme/demo/issues", map[string]any{"title": "labeled", "body": "b", "labels": []string{"bug"}})
+	e.api(bob, "POST", "/repos/acme/demo/issues", map[string]any{"title": "unlabeled", "body": "b"})
+	qSearch := `fragment issue on Issue {number,title,url,state,updatedAt,labels(first:100){nodes{id,name,description,color},totalCount}} query IssueSearch($repo: String!, $owner: String!, $type: SearchType!, $limit: Int, $after: String, $query: String!) { repository(name: $repo, owner: $owner) { hasIssuesEnabled } search(type: $type, last: $limit, after: $after, query: $query) { issueCount nodes { ...issue } pageInfo { hasNextPage endCursor } } }`
+	out = gqlDo(t, e, alice, qSearch, map[string]any{"owner": "acme", "repo": "demo", "type": "ISSUE", "query": "label:bug repo:acme/demo state:open type:issue"})
+	search := out["data"].(map[string]any)["search"].(map[string]any)
+	if search["issueCount"].(float64) != 1 {
+		t.Fatalf("label search issueCount = %v, want 1", search["issueCount"])
+	}
+	nodes := search["nodes"].([]any)
+	if len(nodes) != 1 || nodes[0].(map[string]any)["title"] != "labeled" {
+		t.Fatalf("label search nodes = %v", nodes)
+	}
+	// no label match -> 0
+	out = gqlDo(t, e, alice, qSearch, map[string]any{"owner": "acme", "repo": "demo", "type": "ISSUE", "query": "label:nope repo:acme/demo state:open type:issue"})
+	if n := out["data"].(map[string]any)["search"].(map[string]any)["issueCount"].(float64); n != 0 {
+		t.Fatalf("missing label search = %v, want 0", n)
+	}
+	// PR search finds the PR (state open)
+	out = gqlDo(t, e, alice, qSearch, map[string]any{"owner": "acme", "repo": "demo", "type": "PR", "query": "repo:acme/demo state:open type:pr"})
+	if n := out["data"].(map[string]any)["search"].(map[string]any)["issueCount"].(float64); n != 1 {
+		t.Fatalf("PR search = %v, want 1", n)
+	}
+	// REST search/issues is explicitly unsupported
+	code, body := e.rawAPI(alice, "GET", "/search/issues?q=x", nil)
+	if code != 404 || !strings.Contains(body, "unsupported by github-proxy: search/issues") {
+		t.Fatalf("REST search/issues = %d %s", code, body)
+	}
+}

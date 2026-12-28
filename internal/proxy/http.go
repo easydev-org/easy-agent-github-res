@@ -933,8 +933,9 @@ func (s *Server) hIssues(w http.ResponseWriter, r *http.Request, sub *Subaccount
 				return
 			}
 			var body struct {
-				Title string `json:"title"`
-				Body  string `json:"body"`
+				Title  string   `json:"title"`
+				Body   string   `json:"body"`
+				Labels []string `json:"labels"`
 			}
 			if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Title == "" {
 				writeErr(w, 422, "title is required")
@@ -946,6 +947,9 @@ func (s *Server) hIssues(w http.ResponseWriter, r *http.Request, sub *Subaccount
 			if err != nil {
 				writeErr(w, 500, err.Error())
 				return
+			}
+			if len(body.Labels) > 0 {
+				s.st.SetIssueLabels(owner, name, n, body.Labels)
 			}
 			s.repoEvent(owner, name, "issue_opened", map[string]any{"number": n, "title": body.Title, "actor": sub.Login})
 			writeJSON(w, 201, map[string]any{"number": n, "title": body.Title, "body": body.Body, "state": "open", "user": map[string]any{"login": sub.Login}})
@@ -1354,7 +1358,7 @@ func (s *Server) serveRunLogs(w http.ResponseWriter, r *http.Request, owner, nam
 func (s *Server) hSearch(w http.ResponseWriter, r *http.Request, sub *Subaccount, kind string) {
 	q := strings.ToLower(r.URL.Query().Get("q"))
 	if kind != "repositories" {
-		writeJSON(w, 200, map[string]any{"total_count": 0, "items": []any{}})
+		writeErr(w, 404, "unsupported by github-proxy: search/"+kind+" (only search/repositories is implemented)")
 		return
 	}
 	rows, _ := s.st.DB.Query(`SELECT owner,name,default_branch,description,source FROM repos ORDER BY owner,name`)
