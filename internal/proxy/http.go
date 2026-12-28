@@ -24,14 +24,15 @@ type Server struct {
 	adminToken string
 	host       string // advertised host for clone URLs
 	mu         sync.Mutex
-	hookRole   map[string]string // "owner/name|token" -> role for pre-receive
+	locks      map[string]*sync.Mutex
+	out        *Outbound // shared outbound GitHub client (nil = no read-through/search)
 }
 
 func NewServer(st *Store, adminToken, host string) *Server {
 	if host == "" {
 		host = "http://127.0.0.1:8095"
 	}
-	return &Server{st: st, adminToken: adminToken, host: strings.TrimRight(host, "/")}
+	return &Server{st: st, adminToken: adminToken, host: strings.TrimRight(host, "/"), locks: map[string]*sync.Mutex{}}
 }
 
 func (s *Server) Handler() http.Handler {
@@ -93,6 +94,15 @@ func roleLevel(role string) int {
 func (s *Server) effectiveRole(sub *Subaccount, owner, name string) string {
 	if sub == nil {
 		return "tourist"
+	}
+	// External (mirrored) repositories are read-only for everyone, regardless
+	// of role or whitelist: no pushes, PRs, issues, workflows or watches.
+	// Anonymous callers stay tourist; everyone else is capped at watcher.
+	if s.st.RepoIsExternal(owner, name) {
+		if roleLevel(sub.Role) > 10 {
+			return "watcher"
+		}
+		return sub.Role
 	}
 	if roleLevel(sub.Role) >= 20 && !s.st.RepoWhitelisted(owner, name) {
 		return "watcher"
@@ -175,7 +185,7 @@ func (s *Server) hUser(w http.ResponseWriter, sub *Subaccount) {
 
 func (s *Server) hOrgRepos(w http.ResponseWriter, r *http.Request, sub *Subaccount, org string) {
 	if r.Method == http.MethodGet {
-		rows, err := s.st.DB.Query(`SELECT owner,name,default_branch,description FROM repos WHERE owner=? ORDER BY name`, org)
+		rows, err := s.st.DB.Query(`SELECT owner,name,default_branch,description FROM repos WHERE owner=? AND source NOT IN ('mirror','upstream') ORDER BY name`, org)
 		if err != nil {
 			writeErr(w, 500, err.Error())
 			return
@@ -227,6 +237,7 @@ func (s *Server) hOrgRepos(w http.ResponseWriter, r *http.Request, sub *Subaccou
 			"owner": map[string]any{"login": org}, "default_branch": body.DefaultBranch,
 			"description": body.Description, "private": false,
 			"html_url": s.host + "/" + org + "/" + body.Name, "clone_url": s.host + "/" + org + "/" + body.Name + ".git",
+			"is_fork": false, "read_only": false, "source": "local",
 		})
 		return
 	}
@@ -237,8 +248,29 @@ func (s *Server) repoEvent(owner, name, ev string, payload any) {
 	s.st.emitEvent("github.repo", "github.repo/"+owner+"/"+name, ev, payload)
 }
 
+// resolveRepo returns local repo metadata, or mirrors an external GitHub
+// repository on read (check-on-read: refreshes from upstream if available).
+func (s *Server) resolveRepo(r *http.Request, owner, name string) (Repo, error) {
+	if _, err := s.st.Repo2(owner, name); err == nil {
+		return s.st.Repo2(owner, name)
+	}
+	if !validRepoSegment(owner) || !validRepoSegment(name) {
+		return Repo{}, fmt.Errorf("repo %s/%s not found", owner, name)
+	}
+	// only mirror on plain read requests (GET/HEAD); writes to an unknown repo
+	// are never treated as external
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		return Repo{}, fmt.Errorf("repo %s/%s not found", owner, name)
+	}
+	meta, err := s.EnsureExternal(r.Context(), owner, name, true)
+	if err != nil {
+		return Repo{}, err
+	}
+	return meta, nil
+}
+
 func (s *Server) hRepo(w http.ResponseWriter, r *http.Request, sub *Subaccount, owner, name string, rest []string) {
-	repo, err := s.st.Repo2(owner, name)
+	repo, err := s.resolveRepo(r, owner, name)
 	if err != nil {
 		writeErr(w, 404, err.Error())
 		return
@@ -249,6 +281,11 @@ func (s *Server) hRepo(w http.ResponseWriter, r *http.Request, sub *Subaccount, 
 	// scope policy: a token scoped to specific repos/orgs cannot even read others.
 	if sub.Role != "tourist" && !SubaccountHasRepoAccess(sub.Scope, owner, name) {
 		writeErr(w, 404, "repository not found")
+		return
+	}
+	// External repositories: reads only, any write is rejected explicitly.
+	if s.isExternal(owner, name) && r.Method != http.MethodGet && r.Method != http.MethodHead {
+		writeErr(w, 403, "external repository "+owner+"/"+name+" is read-only; create a new local repository via the proxy to make changes")
 		return
 	}
 	if len(rest) == 0 {
@@ -268,7 +305,14 @@ func (s *Server) hRepo(w http.ResponseWriter, r *http.Request, sub *Subaccount, 
 				"default_branch": repo.DefaultBranch, "description": repo.Description, "private": false,
 				"html_url": s.host + "/" + owner + "/" + name, "clone_url": s.host + "/" + owner + "/" + name + ".git",
 				"whitelisted": s.st.RepoWhitelisted(owner, name), "effective_role": sub.Role,
-				"permissions": map[string]any{"admin": sub.Role == "maintainer", "push": roleLevel(sub.Role) >= 20, "pull": true},
+				"read_only": s.isExternal(owner, name), "is_fork": false, "fork": false,
+				"source": func() string {
+					if s.isExternal(owner, name) {
+						return "mirror"
+					}
+					return "local"
+				}(),
+				"permissions": map[string]any{"admin": sub.Role == "maintainer" && !s.isExternal(owner, name), "push": roleLevel(sub.Role) >= 20 && !s.isExternal(owner, name), "pull": true},
 			})
 			return
 		}
@@ -1226,17 +1270,55 @@ func (s *Server) hSearch(w http.ResponseWriter, r *http.Request, sub *Subaccount
 		writeJSON(w, 200, map[string]any{"total_count": 0, "items": []any{}})
 		return
 	}
-	rows, _ := s.st.DB.Query(`SELECT owner,name,default_branch,description FROM repos ORDER BY owner,name`)
-	defer rows.Close()
+	rows, _ := s.st.DB.Query(`SELECT owner,name,default_branch,description,source FROM repos ORDER BY owner,name`)
 	var items []map[string]any
+	seen := map[string]bool{}
 	for rows.Next() {
-		var owner, name, db, desc string
-		_ = rows.Scan(&owner, &name, &db, &desc)
+		var owner, name, db, desc, src string
+		_ = rows.Scan(&owner, &name, &db, &desc, &src)
 		full := owner + "/" + name
 		if q != "" && !strings.Contains(strings.ToLower(full+" "+desc), q) {
 			continue
 		}
 		items = append(items, map[string]any{"full_name": full, "name": name, "owner": map[string]any{"login": owner}, "description": desc, "default_branch": db})
+		seen[strings.ToLower(full)] = true
+	}
+	rows.Close()
+	// read-through: ask GitHub (through the outbound worker) when a client or
+	// query is available; results are cached in SQLite with a TTL.
+	if s.out != nil && r.URL.Query().Get("local") != "true" {
+		cacheKey := "repos:" + strings.ToLower(q)
+		var out map[string]any
+		if raw, ok := s.st.searchCacheGet(cacheKey, 10*time.Minute); ok {
+			_ = json.Unmarshal(raw, &out)
+		} else {
+			res, err := s.out.SearchRepos(r.Context(), q, 30)
+			if err == nil {
+				out = res
+				s.st.searchCachePut(cacheKey, res)
+			}
+		}
+		if out != nil {
+			if list, ok := out["items"].([]any); ok {
+				for _, it := range list {
+					m, _ := it.(map[string]any)
+					full, _ := m["full_name"].(string)
+					if full == "" || seen[strings.ToLower(full)] {
+						continue
+					}
+					if priv, _ := m["private"].(bool); priv {
+						// only public upstream repositories may be mirrored
+						continue
+					}
+					seen[strings.ToLower(full)] = true
+					items = append(items, map[string]any{
+						"full_name": full, "name": m["name"], "owner": m["owner"], "description": m["description"],
+						"default_branch": m["default_branch"], "stargazers_count": m["stargazers_count"], "private": m["private"],
+						"html_url": m["html_url"], "clone_url": m["clone_url"], "external": true,
+					})
+				}
+			}
+		}
 	}
 	if items == nil {
 		items = []map[string]any{}
@@ -1419,6 +1501,20 @@ func (s *Server) admin(w http.ResponseWriter, r *http.Request) {
 		default:
 			writeErr(w, 405, "method not allowed")
 		}
+	case p == "/mirror-source" && r.Method == http.MethodPost:
+		var b struct {
+			Owner    string `json:"owner"`
+			Name     string `json:"name"`
+			CloneURL string `json:"clone_url"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&b)
+		if b.Owner == "" || b.Name == "" {
+			writeErr(w, 422, "owner and name required")
+			return
+		}
+		_, _ = s.st.DB.Exec(`INSERT INTO repos_external_meta(owner,name,clone_url) VALUES(?,?,?)
+			ON CONFLICT(owner,name) DO UPDATE SET clone_url=excluded.clone_url`, b.Owner, b.Name, b.CloneURL)
+		writeJSON(w, 200, map[string]any{"ok": true})
 	case p == "/upstream" && r.Method == http.MethodPost:
 		var b struct {
 			Owner string `json:"owner"`
@@ -1434,7 +1530,9 @@ func (s *Server) admin(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, 404, err.Error())
 			return
 		}
-		if _, err := s.st.DB.Exec(`UPDATE repos SET source='mirror', upstream_url=? WHERE owner=? AND name=?`, strings.TrimSpace(b.URL), b.Owner, b.Name); err != nil {
+		// upstream_url mirrors pushes from a LOCAL repo to its own GitHub repo;
+		// it does not turn the repository into an external (read-only) mirror.
+		if _, err := s.st.DB.Exec(`UPDATE repos SET upstream_url=? WHERE owner=? AND name=?`, strings.TrimSpace(b.URL), b.Owner, b.Name); err != nil {
 			writeErr(w, 500, err.Error())
 			return
 		}
@@ -1470,6 +1568,10 @@ func (s *Server) admin(w http.ResponseWriter, r *http.Request) {
 			Role   string `json:"role"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&b)
+		if s.st.RepoIsExternal(b.Owner, b.Name) {
+			writeJSON(w, 200, map[string]any{"ok": false, "reason": "external repository " + b.Owner + "/" + b.Name + " is read-only; create a new local repository via the proxy to make changes"})
+			return
+		}
 		// whitelist policy: non-whitelisted repos can only be read (watcher/tourist)
 		eff := b.Role
 		if roleLevel(eff) >= 20 && !s.st.RepoWhitelisted(b.Owner, b.Name) {
@@ -1592,12 +1694,23 @@ func (s *Server) gitHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	owner, name := parts[0], parts[1]
+	receive := strings.HasSuffix(rest, "git-receive-pack") || strings.HasSuffix(rest, "git-receive-pack/")
 	if _, err := s.st.Repo2(owner, name); err != nil {
-		writeErr(w, 404, "repository not found")
-		return
+		if receive {
+			writeErr(w, 404, "repository not found")
+			return
+		}
+		// check-on-read: mirror an external repository before serving refs
+		if _, err := s.EnsureExternal(r.Context(), owner, name, true); err != nil {
+			writeErr(w, 404, "repository not found")
+			return
+		}
+	} else if !receive && s.isExternal(owner, name) && strings.Contains(rest, "info/refs") {
+		// check-on-read: refresh an existing mirror from upstream before the
+		// client fetches refs so clones always see the latest state.
+		s.refreshExternalThrottled(r.Context(), owner, name, 2*time.Second)
 	}
 	sub, err := s.authGit(r)
-	receive := strings.HasSuffix(rest, "git-receive-pack") || strings.HasSuffix(rest, "git-receive-pack/")
 	if err != nil {
 		_, _, hasBasic := r.BasicAuth()
 		provided := hasBasic || r.Header.Get("Authorization") != ""
@@ -1614,6 +1727,10 @@ func (s *Server) gitHTTP(w http.ResponseWriter, r *http.Request) {
 	sub = s.repoSub(sub, owner, name)
 	if sub.Role != "tourist" && !SubaccountHasRepoAccess(sub.Scope, owner, name) {
 		writeErr(w, 404, "repository not found")
+		return
+	}
+	if receive && s.isExternal(owner, name) {
+		writeErr(w, 403, "external repository "+owner+"/"+name+" is read-only; create a new local repository via the proxy to make changes")
 		return
 	}
 	// receive-pack requires developer+
@@ -1732,3 +1849,27 @@ func (s *Server) serveRunLogsZip(w http.ResponseWriter, r *http.Request, owner, 
 	w.Header().Set("X-Log-Source", "local-cache")
 	_, _ = w.Write(buf.Bytes())
 }
+
+// SetOutbound configures the outbound GitHub client used for external repo
+// read-through mirroring and search (normally the same client as the worker).
+func (s *Server) SetOutbound(o *Outbound) { s.out = o }
+
+func (s *Server) mirrorLock(key string) *sync.Mutex {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.locks == nil {
+		s.locks = map[string]*sync.Mutex{}
+	}
+	if l, ok := s.locks[key]; ok {
+		return l
+	}
+	l := &sync.Mutex{}
+	s.locks[key] = l
+	return l
+}
+
+// responseWriter is the subset of http.ResponseWriter used by rejectExternalWrite.
+type responseWriter = http.ResponseWriter
+
+// isExternalPath reports whether a relative API path targets an external repo.
+func (s *Server) isExternalPath(owner, name string) bool { return s.st.RepoIsExternal(owner, name) }

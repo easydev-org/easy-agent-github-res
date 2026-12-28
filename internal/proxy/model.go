@@ -221,6 +221,10 @@ func (s *Store) BranchOwner(owner, name, branch string) string {
 }
 
 func (s *Store) CreateBranch(owner, name, branch, fromSHA string) error {
+	if err := s.checkWritable(owner, name); err != nil {
+		return err
+	}
+
 	dir := s.RepoDir(owner, name)
 	if RefSHA(dir, "refs/heads/"+branch) != "" {
 		return fmt.Errorf("branch %s already exists", branch)
@@ -240,6 +244,10 @@ func (s *Store) PushCommits(owner, name, branch, message string, files []FileCha
 }
 
 func (s *Store) PushCommitsAs(owner, name, branch, message string, files []FileChange, author string) (string, error) {
+	if err := s.checkWritable(owner, name); err != nil {
+		return "", err
+	}
+
 	dir := s.RepoDir(owner, name)
 	if RefSHA(dir, "refs/heads/"+branch) == "" {
 		return "", fmt.Errorf("branch %s not found", branch)
@@ -269,6 +277,10 @@ func (s *Store) PushCommitsAs(owner, name, branch, message string, files []FileC
 }
 
 func (s *Store) DeleteBranch(owner, name, branch string) error {
+	if err := s.checkWritable(owner, name); err != nil {
+		return err
+	}
+
 	dir := s.RepoDir(owner, name)
 	if RefSHA(dir, "refs/heads/"+branch) == "" {
 		return fmt.Errorf("branch %s not found", branch)
@@ -324,6 +336,10 @@ func (s *Store) CreatePR(owner, name string, np NewPR) (PR, error) {
 }
 
 func (s *Store) CreatePRAs(owner, name string, np NewPR, author string) (PR, error) {
+	if err := s.checkWritable(owner, name); err != nil {
+		return PR{}, err
+	}
+
 	dir := s.RepoDir(owner, name)
 	if RefSHA(dir, "refs/heads/"+np.Head) == "" {
 		return PR{}, fmt.Errorf("head branch %q not found", np.Head)
@@ -365,6 +381,10 @@ func (s *Store) prGet(owner, name string, number int) (PR, error) {
 }
 
 func (s *Store) UpdatePR(owner, name string, number int, title, body string) (PR, error) {
+	if err := s.checkWritable(owner, name); err != nil {
+		return PR{}, err
+	}
+
 	p, err := s.prGet(owner, name, number)
 	if err != nil {
 		return PR{}, err
@@ -385,6 +405,10 @@ func (s *Store) CommentPR(owner, name string, number int, body string) (Comment,
 
 // CommentPRAs records a PR comment with the author subaccount login.
 func (s *Store) CommentPRAs(owner, name string, number int, body, author string) (Comment, error) {
+	if err := s.checkWritable(owner, name); err != nil {
+		return Comment{}, err
+	}
+
 	if _, err := s.prGet(owner, name, number); err != nil {
 		return Comment{}, err
 	}
@@ -397,6 +421,10 @@ func (s *Store) CommentPRAs(owner, name string, number int, body, author string)
 }
 
 func (s *Store) ClosePR(owner, name string, number int) (PR, error) {
+	if err := s.checkWritable(owner, name); err != nil {
+		return PR{}, err
+	}
+
 	p, err := s.prGet(owner, name, number)
 	if err != nil {
 		return PR{}, err
@@ -415,6 +443,10 @@ func (s *Store) ReviewPR(owner, name string, number int, event, body string) err
 
 // ReviewPRAs records a review with the reviewer subaccount login.
 func (s *Store) ReviewPRAs(owner, name string, number int, event, body, reviewer string) error {
+	if err := s.checkWritable(owner, name); err != nil {
+		return err
+	}
+
 	if _, err := s.prGet(owner, name, number); err != nil {
 		return err
 	}
@@ -429,6 +461,10 @@ func (s *Store) MergePR(owner, name string, number int, method string) (PR, erro
 // MergePRAs merges a PR recording the acting subaccount as merged_by and as
 // the author/committer of a generated merge commit.
 func (s *Store) MergePRAs(owner, name string, number int, method, actor string) (PR, error) {
+	if err := s.checkWritable(owner, name); err != nil {
+		return PR{}, err
+	}
+
 	p, err := s.prGet(owner, name, number)
 	if err != nil {
 		return PR{}, err
@@ -465,6 +501,10 @@ func (s *Store) CreateTag(owner, name, tag, ref, message string) (Tag, error) {
 
 // CreateTagAs creates a tag recording the acting subaccount as author.
 func (s *Store) CreateTagAs(owner, name, tag, ref, message, actor string) (Tag, error) {
+	if err := s.checkWritable(owner, name); err != nil {
+		return Tag{}, err
+	}
+
 	if actor == "" {
 		actor = "maintainer"
 	}
@@ -476,6 +516,10 @@ func (s *Store) CreateTagAs(owner, name, tag, ref, message, actor string) (Tag, 
 }
 
 func (s *Store) DeleteTag(owner, name, tag string) error {
+	if err := s.checkWritable(owner, name); err != nil {
+		return err
+	}
+
 	return DeleteTag(s.RepoDir(owner, name), tag, "maintainer")
 }
 
@@ -540,6 +584,10 @@ func (s *Store) TriggerRun(owner, name, workflow, ref string, inputs map[string]
 }
 
 func (s *Store) TriggerRunAs(owner, name, workflow, ref string, inputs map[string]string, actor string) (ActionRun, error) {
+	if err := s.checkWritable(owner, name); err != nil {
+		return ActionRun{}, err
+	}
+
 	dir := s.RepoDir(owner, name)
 	if _, err := s.Repo2(owner, name); err != nil {
 		return ActionRun{}, err
@@ -568,6 +616,10 @@ func (s *Store) TriggerRunAs(owner, name, workflow, ref string, inputs map[strin
 }
 
 func (s *Store) CancelRun(owner, name string, runID int64) error {
+	if err := s.checkWritable(owner, name); err != nil {
+		return err
+	}
+
 	res, err := s.DB.Exec(`UPDATE action_runs SET status='completed', conclusion='cancelled', completed_at=? WHERE owner=? AND name=? AND id=? AND status!='completed'`,
 		nowRFC(), owner, name, runID)
 	if err != nil {

@@ -327,8 +327,8 @@ func TestWhitelistPolicy(t *testing.T) {
 	dev := e.subaccount("ext", "bob", "developer")
 	watch := e.subaccount("ext", "carol", "watcher")
 
-	// upstream (mirrored) repo: not created via proxy, not whitelisted
-	if err := e.st.SeedSource("upstream", "lib", "main", "external", "mirror"); err != nil {
+	// untrusted repo: not created via proxy, not whitelisted (not a mirror)
+	if err := e.st.SeedSource("upstream", "lib", "main", "external", "untrusted"); err != nil {
 		t.Fatal(err)
 	}
 	// maintainer gets downgraded to watcher (read-only) on non-whitelisted repo
@@ -404,7 +404,7 @@ func TestWhitelistGitPush(t *testing.T) {
 	}
 	e := newTestEnv(t)
 	dev := e.subaccount("ext", "bob", "developer")
-	e.st.SeedSource("upstream", "lib", "main", "external", "mirror")
+	e.st.SeedSource("upstream", "lib", "main", "external", "untrusted")
 	// clone anonymously (tourist, read-only)
 	work := t.TempDir()
 	runGit := func(dir string, args ...string) string {

@@ -15,7 +15,7 @@ func TestPostReceiveEventsAndQueuedUpstreamPush(t *testing.T) {
 	e := newTestEnv(t)
 	maint := e.subaccount("acme", "alice", "maintainer")
 	dev := e.subaccount("acme", "bob", "developer")
-	e.st.SeedSourceAs("acme", "demo", "main", "", "mirror", "acme")
+	e.st.SeedSourceAs("acme", "demo", "main", "", "local", "acme")
 	// grant dev access to this repo
 	e.adminReq("POST", "/whitelist", map[string]any{"kind": "repo", "value": "acme/demo"})
 	e.adminReq("POST", "/upstream", map[string]any{"owner": "acme", "name": "demo", "url": "https://github.com/acme/demo"})

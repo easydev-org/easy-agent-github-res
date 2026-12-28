@@ -30,6 +30,85 @@ type Worker struct {
 	client   *http.Client
 	proxyURL string
 	log      *slog.Logger
+	out      *Outbound
+}
+
+// Outbound is the shared GitHub REST + git client used by the worker and by
+// read-through mirroring (the only code that contacts GitHub).
+type Outbound struct {
+	token    string
+	apiBase  string
+	proxyURL string
+	client   *http.Client
+}
+
+// RepoMeta is the subset of GitHub repository metadata the proxy needs.
+type RepoMeta struct {
+	FullName      string `json:"full_name"`
+	DefaultBranch string `json:"default_branch"`
+	Description   string `json:"description"`
+	CloneURL      string `json:"clone_url"`
+	Private       bool   `json:"private"`
+	Archived      bool   `json:"archived"`
+	Fork          bool   `json:"fork"`
+}
+
+// RepoMeta fetches repository metadata from GitHub. Returns (meta, status, err).
+func (o *Outbound) RepoMeta(ctx context.Context, owner, name string) (RepoMeta, int, error) {
+	if o == nil {
+		return RepoMeta{}, 0, fmt.Errorf("outbound GitHub client not configured")
+	}
+	var m RepoMeta
+	url := fmt.Sprintf("%s/repos/%s/%s", o.apiBase, owner, name)
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	o.auth(req)
+	resp, err := o.client.Do(req)
+	if err != nil {
+		return m, 0, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 300 {
+		return m, resp.StatusCode, fmt.Errorf("github status %d", resp.StatusCode)
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&m); err != nil {
+		return m, 0, err
+	}
+	return m, resp.StatusCode, nil
+}
+
+func (o *Outbound) auth(req *http.Request) {
+	if o.token != "" {
+		req.Header.Set("Authorization", "Bearer "+o.token)
+	}
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
+	req.Header.Set("User-Agent", "easy-agent-github-proxy")
+}
+
+// SearchRepos calls GitHub's repository search API.
+func (o *Outbound) SearchRepos(ctx context.Context, q string, perPage int) (map[string]any, error) {
+	if o == nil {
+		return nil, fmt.Errorf("outbound GitHub client not configured")
+	}
+	if perPage <= 0 || perPage > 100 {
+		perPage = 30
+	}
+	url := fmt.Sprintf("%s/search/repositories?q=%s&per_page=%d", o.apiBase, urlQuery(q), perPage)
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	o.auth(req)
+	resp, err := o.client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("github search status %d", resp.StatusCode)
+	}
+	var out map[string]any
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 type WorkerOptions struct {
@@ -54,6 +133,20 @@ func NewWorker(st *Store, opt WorkerOptions) *Worker {
 	if opt.Log == nil {
 		opt.Log = slog.Default()
 	}
+	out := NewOutbound(opt)
+	return &Worker{st: st, token: opt.Token, apiBase: strings.TrimRight(opt.APIBase, "/"), poll: opt.Poll,
+		interval: opt.Every, client: out.client, proxyURL: opt.Proxy, log: opt.Log, out: out}
+}
+
+// NewOutbound builds the shared outbound GitHub REST client.
+func NewOutbound(opt WorkerOptions) *Outbound {
+	apiBase := opt.APIBase
+	if apiBase == "" {
+		apiBase = "https://api.github.com"
+	}
+	if opt.Log == nil {
+		opt.Log = slog.Default()
+	}
 	tr := http.DefaultTransport.(*http.Transport).Clone()
 	if opt.Proxy != "" {
 		if pu, err := url.Parse(opt.Proxy); err == nil {
@@ -64,8 +157,25 @@ func NewWorker(st *Store, opt WorkerOptions) *Worker {
 	} else {
 		tr.Proxy = http.ProxyFromEnvironment
 	}
-	return &Worker{st: st, token: opt.Token, apiBase: strings.TrimRight(opt.APIBase, "/"), poll: opt.Poll,
-		interval: opt.Every, client: &http.Client{Timeout: 30 * time.Second, Transport: tr}, proxyURL: opt.Proxy, log: opt.Log}
+	return &Outbound{token: opt.Token, apiBase: strings.TrimRight(apiBase, "/"), proxyURL: opt.Proxy,
+		client: &http.Client{Timeout: 30 * time.Second, Transport: tr}}
+}
+
+// NewWorkerWithOutbound builds a worker using an existing outbound client.
+func NewWorkerWithOutbound(st *Store, out *Outbound, poll time.Duration, log *slog.Logger) *Worker {
+	if poll <= 0 {
+		poll = 5 * time.Second
+	}
+	if log == nil {
+		log = slog.Default()
+	}
+	w := NewWorker(st, WorkerOptions{Poll: poll, Log: log})
+	w.out = out
+	w.client = out.client
+	w.proxyURL = out.proxyURL
+	w.apiBase = out.apiBase
+	w.token = out.token
+	return w
 }
 
 func (w *Worker) Run(ctx context.Context) {
@@ -503,4 +613,9 @@ func (w *Worker) RequeueAwaitingRuns() {
 		_, _ = w.st.DB.Exec(`INSERT INTO outbox(kind,payload_json,created_at) VALUES('dispatch',?,?)`,
 			fmt.Sprintf(`{"run_id":%d,"owner":%q,"name":%q,"workflow":%q,"ref":%q}`, r.id, r.owner, r.name, r.wf, r.ref), nowRFC())
 	}
+}
+
+func urlQuery(s string) string {
+	r := strings.NewReplacer(" ", "+", "&", "%26", "#", "%23", "?", "%3F", "%", "%25")
+	return r.Replace(s)
 }

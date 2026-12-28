@@ -251,7 +251,7 @@ func (s *Server) graphql(w0 http.ResponseWriter, r *http.Request) {
 		if f, ok := vars["perPage"].(float64); ok && f > 0 {
 			perPage = int(f)
 		}
-		rows, _ := s.st.DB.Query(`SELECT owner,name,description,default_branch FROM repos WHERE owner=? ORDER BY name LIMIT ?`, login, perPage)
+		rows, _ := s.st.DB.Query(`SELECT owner,name,description,default_branch FROM repos WHERE owner=? AND source NOT IN ('mirror','upstream') ORDER BY name LIMIT ?`, login, perPage)
 		var nodes []map[string]any
 		for rows.Next() {
 			var o, n, d, db string
@@ -336,6 +336,12 @@ func (s *Server) graphql(w0 http.ResponseWriter, r *http.Request) {
 			owner = str("owner")
 		}
 		repo, rerr := s.st.Repo2(owner, name)
+		if rerr != nil && !strings.Contains(q, "mutation") {
+			// read-through mirror: gh repo view/clone on an external repo
+			if ext, eerr := s.EnsureExternal(r.Context(), owner, name, true); eerr == nil {
+				repo, rerr = ext, nil
+			}
+		}
 		if rerr != nil {
 			writeGraphQL(w, map[string]any{"repository": nil},
 				gqlError{Message: "Could not resolve to a Repository with the name '" + owner + "/" + name + "'.", Type: "NOT_FOUND"})
@@ -695,6 +701,10 @@ func (s *Server) gqlIssueMutation(w http.ResponseWriter, sub *Subaccount, q stri
 			writeGraphQL(w, nil, gqlError{Message: "issue not found"})
 			return
 		}
+		if s.isExternal(owner, name) {
+			writeGraphQL(w, nil, gqlError{Message: "external repository " + owner + "/" + name + " is read-only"})
+			return
+		}
 		eff = s.repoSub(sub, owner, name)
 		if roleLevel(eff.Role) < 20 {
 			writeGraphQL(w, nil, gqlError{Message: "developer role required (and repo must be whitelisted)"})
@@ -717,6 +727,10 @@ func (s *Server) gqlIssueMutation(w http.ResponseWriter, sub *Subaccount, q stri
 		eff := s.repoSub(sub, owner, name)
 		if _, err := s.st.Repo2(owner, name); err != nil {
 			writeGraphQL(w, nil, gqlError{Message: "repository not found"})
+			return
+		}
+		if s.isExternal(owner, name) {
+			writeGraphQL(w, nil, gqlError{Message: "external repository " + owner + "/" + name + " is read-only"})
 			return
 		}
 		if roleLevel(eff.Role) < 20 {
@@ -756,6 +770,10 @@ func (s *Server) gqlIssueMutation(w http.ResponseWriter, sub *Subaccount, q stri
 			writeGraphQL(w, nil, gqlError{Message: "issue not found"})
 			return
 		}
+		if s.isExternal(owner, name) {
+			writeGraphQL(w, nil, gqlError{Message: "external repository " + owner + "/" + name + " is read-only"})
+			return
+		}
 		eff := s.repoSub(sub, owner, name)
 		if roleLevel(eff.Role) < 20 {
 			writeGraphQL(w, nil, gqlError{Message: "developer role required (and repo must be whitelisted)"})
@@ -787,6 +805,10 @@ func (s *Server) gqlIssueMutation(w http.ResponseWriter, sub *Subaccount, q stri
 				writeGraphQL(w, nil, gqlError{Message: "issue not found"})
 				return
 			}
+			if s.isExternal(owner, name) {
+				writeGraphQL(w, nil, gqlError{Message: "external repository " + owner + "/" + name + " is read-only"})
+				return
+			}
 			if roleLevel(eff.Role) < 20 {
 				writeGraphQL(w, nil, gqlError{Message: "developer role required (and repo must be whitelisted)"})
 				return
@@ -800,6 +822,10 @@ func (s *Server) gqlIssueMutation(w http.ResponseWriter, sub *Subaccount, q stri
 			owner, name, num, eff, ok := s.resolvePRID(subj)
 			if !ok {
 				writeGraphQL(w, nil, gqlError{Message: "pull request not found"})
+				return
+			}
+			if s.isExternal(owner, name) {
+				writeGraphQL(w, nil, gqlError{Message: "external repository " + owner + "/" + name + " is read-only"})
 				return
 			}
 			if roleLevel(eff.Role) < 20 {
@@ -921,12 +947,22 @@ func (s *Server) gqlPRMutation(w http.ResponseWriter, sub *Subaccount, q string,
 		}
 		return ""
 	}
+	extCheck := func(owner, name string) bool {
+		if s.isExternal(owner, name) {
+			writeGraphQL(w, nil, gqlError{Message: "external repository " + owner + "/" + name + " is read-only"})
+			return true
+		}
+		return false
+	}
 	switch {
 	case strings.Contains(q, "createPullRequest("):
 		owner, name := parseGqlRepoID(getS("repositoryId"))
 		eff := s.repoSub(sub, owner, name)
 		if _, err := s.st.Repo2(owner, name); err != nil {
 			writeGraphQL(w, nil, gqlError{Message: "repository not found"})
+			return
+		}
+		if extCheck(owner, name) {
 			return
 		}
 		if roleLevel(eff.Role) < 20 {
@@ -947,6 +983,9 @@ func (s *Server) gqlPRMutation(w http.ResponseWriter, sub *Subaccount, q string,
 		owner, name, num, eff, ok := s.resolvePRID(getS("pullRequestId"))
 		if !ok {
 			writeGraphQL(w, nil, gqlError{Message: "pull request not found"})
+			return
+		}
+		if extCheck(owner, name) {
 			return
 		}
 		eff = s.repoSub(sub, owner, name)
@@ -996,6 +1035,9 @@ func (s *Server) gqlPRMutation(w http.ResponseWriter, sub *Subaccount, q string,
 		}
 		if !ok {
 			writeGraphQL(w, nil, gqlError{Message: "pull request not found"})
+			return
+		}
+		if extCheck(owner, name) {
 			return
 		}
 		eff := s.repoSub(sub, owner, name)

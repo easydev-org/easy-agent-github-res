@@ -101,8 +101,13 @@ func main() {
 		}
 	}()
 
+	// The outbound GitHub client is shared by the worker and read-through
+	// mirroring/search. It is always created so mirroring works even when the
+	// background worker loop is disabled.
+	out := proxy.NewOutbound(proxy.WorkerOptions{Token: *ghToken, APIBase: *ghAPI, Proxy: *ghProxy, Log: slog.Default()})
+	srv.SetOutbound(out)
 	if *worker {
-		w := proxy.NewWorker(st, proxy.WorkerOptions{Token: *ghToken, APIBase: *ghAPI, Proxy: *ghProxy, Poll: *syncPoll, Log: slog.Default()})
+		w := proxy.NewWorkerWithOutbound(st, out, *syncPoll, slog.Default())
 		go w.Run(ctx)
 	}
 

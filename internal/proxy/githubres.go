@@ -13,6 +13,10 @@ type Backend struct {
 // NewBackend wraps st as a githubres.Backend.
 func NewBackend(st *Store) githubres.Backend { return &Backend{Store: st} }
 
+// IsExternal implements the optional externalRepository interface checked by
+// the ARP service before registering watch subscriptions.
+func (b *Backend) IsExternal(owner, name string) bool { return b.Store.RepoIsExternal(owner, name) }
+
 func (b *Backend) Repo(owner, name string) (githubres.Repo, error) {
 	r, err := b.Store.Repo2(owner, name)
 	return githubres.Repo{Owner: r.Owner, Name: r.Name, DefaultBranch: r.DefaultBranch, Description: r.Description}, err

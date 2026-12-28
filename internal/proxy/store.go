@@ -124,6 +124,13 @@ CREATE TABLE IF NOT EXISTS whitelist (
   kind TEXT NOT NULL, value TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT (datetime('now')),
   PRIMARY KEY (kind, value)
 );
+CREATE TABLE IF NOT EXISTS search_cache (
+  key TEXT PRIMARY KEY, response_json TEXT NOT NULL, fetched_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS repos_external_meta (
+  owner TEXT NOT NULL, name TEXT NOT NULL, clone_url TEXT NOT NULL DEFAULT '',
+  PRIMARY KEY (owner, name)
+);
 CREATE TABLE IF NOT EXISTS watches (
   resource_id TEXT NOT NULL, event_type TEXT NOT NULL,
   PRIMARY KEY (resource_id, event_type)
@@ -430,4 +437,22 @@ func SubaccountHasRepoAccess(scope, owner, name string) bool {
 		}
 	}
 	return false
+}
+
+// RepoIsExternal reports whether owner/name is a mirrored external repo.
+func (s *Store) RepoIsExternal(owner, name string) bool {
+	var source string
+	if err := s.DB.QueryRow(`SELECT source FROM repos WHERE owner=? AND name=?`, owner, name).Scan(&source); err != nil {
+		return false
+	}
+	return source == "mirror" || source == "upstream"
+}
+
+// checkWritable rejects writes to external (mirrored) repositories: they are
+// strictly read-only for every role and anonymous/tourist callers.
+func (s *Store) checkWritable(owner, name string) error {
+	if s.RepoIsExternal(owner, name) {
+		return fmt.Errorf("external repository %s/%s is read-only; create a new local repository via the proxy to make changes", owner, name)
+	}
+	return nil
 }

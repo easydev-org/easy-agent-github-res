@@ -919,6 +919,13 @@ func (s *Service) registerMethods() {
 	arp.TypedMethod(svc, RepoType, arp.Method{MethodID: "watch_add", Effect: "write", RequiredScope: "repo:read", RequiredRole: "watcher",
 		Description: "Subscribe to event types (role whitelist enforced: watcher 3, developer covers watcher + own-object events, maintainer all)."},
 		func(ctx *arp.Ctx, a WatchAddArgs) (any, *arp.Error) {
+			owner, name, _, err := ParseRepoID(ctx.Resource)
+			if err != nil {
+				return nil, arp.NewError(arp.ErrInvalidArgs, err.Error(), nil)
+			}
+			if ec, ok := s.be.(interface{ IsExternal(owner, name string) bool }); ok && ec.IsExternal(owner, name) {
+				return nil, arp.NewError(arp.ErrForbidden, "external repository is read-only: watch subscriptions are not allowed", map[string]any{"reason": "external_read_only"})
+			}
 			role := ctx.Role
 			// For a per-agent github.repo#scope resource, remember its own subscription set.
 			allow := allowedEvents[role]

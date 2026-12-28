@@ -108,6 +108,29 @@ github-proxy` / `UNSUPPORTED` error; there is no fallback to real GitHub.
   upstream GitHub repo by the worker (`git push` with the account's GitHub
   token), so `push`-triggered GitHub Actions run there.
 
+## External GitHub repositories (read-only, no forks)
+
+- `gh search repos ...` hits `GET /api/v3/search/repositories`, which returns
+  local repos plus public upstream results fetched by the outbound worker
+  through `-github-proxy` and cached in SQLite (10 min TTL). Private upstream
+  results are always filtered out.
+- `gh repo view/clone OWNER/REPO` and `git clone` on an unknown repository
+  mirror it on demand from GitHub (bare, branches+tags only) and refresh it on
+  read (check-on-read: `git fetch --prune` before serving refs) so clones always
+  get the latest upstream state. Mirrored repos are stored with
+  `source=mirror` and `upstream_url`, and have **no fork relationship**.
+- External repos are **strictly read-only** for every role, whitelist entry,
+  subaccount and tourist: pushes (pre-receive + receive-pack + Store guards),
+  branches, tags, PRs, issues, comments, reviews, workflow dispatch/cancel/rerun,
+  repo delete, watch subscriptions and repo settings are all rejected with
+  `external repository is read-only`. To change an external repo, create a new
+  local repo via the proxy (`gh repo create`) and push your changes there.
+- Only public upstream repos are mirrored (done by the worker; never a
+  subaccount's token), so a server GitHub token cannot leak private repos.
+- Local repos keep an optional `upstream_url` (`POST /admin/upstream`) which
+  mirrors *pushes* to the matching GitHub repo so push-triggered GitHub Actions
+  run there; this does not make them external/read-only.
+
 ## Subaccount scope & lifecycle
 
 - `scope`: `*` (default) or comma-separated `owner/name`, `owner/*`,
