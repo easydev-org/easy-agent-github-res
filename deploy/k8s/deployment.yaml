@@ -25,8 +25,8 @@ spec:
         - name: ghcr-silver
       containers:
         - name: github-proxy
-          image: ghcr.io/easydev-org/easy-agent-github-res:latest
-          imagePullPolicy: IfNotPresent
+          image: ghcr.io/easydev-org/easy-agent-github-res:sha-e67f083e0551
+          imagePullPolicy: Always
           args:
             - "-dir=/data"
             - "-addr=0.0.0.0:8095"
