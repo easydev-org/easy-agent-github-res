@@ -351,7 +351,7 @@ func TestRoleNotificationSets(t *testing.T) {
 // TestActionRunRouting: action runs route by object (PR / branch / protected).
 func TestActionRunRouting(t *testing.T) {
 	e := newTestEnv(t)
-	e.st.Seed("acme", "demo", "main", "main")
+	e.st.Seed("acme", "demo", "main", "", "main")
 	// Protection lookup is normally installed by NewEventDispatcher.
 	_ = NewEventDispatcher(e.st, nil, 0, nil)
 	prTargets := EventTargets("github.repo", "github.repo/acme/demo", "action_run_completed",
