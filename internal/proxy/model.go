@@ -144,7 +144,11 @@ func (s *Store) SeedAs(owner, name, defaultBranch, description, creator string, 
 		owner, name, defaultBranch, description, string(prot)); err != nil {
 		return err
 	}
-	return InitRepo(s.RepoDir(owner, name), defaultBranch, creator, description)
+	if err := InitRepo(s.RepoDir(owner, name), defaultBranch, creator, description); err != nil {
+		return err
+	}
+	s.SeedDefaultLabels(owner, name)
+	return nil
 }
 
 func (s *Store) repoProtected(owner, name string) map[string][]string {

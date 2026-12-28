@@ -87,26 +87,257 @@ func writeGraphQL(w http.ResponseWriter, data any, errs ...gqlError) {
 	_ = json.NewEncoder(w).Encode(out)
 }
 
-var reIdent = regexp.MustCompile(`[A-Za-z_][A-Za-z0-9_]*`)
-
 // pruneGQL drops keys from the response that never occur in the query text.
 // The real gh CLI decodes GraphQL responses with a strict decoder that errors
 // on any field it did not ask for (shurcooL/graphql), while our shim builds
 // generous objects; pruning makes the response acceptable to gh.
-func pruneGQL(v any, wanted map[string]bool) any {
+// selection is a parsed GraphQL selection set node.
+type selection struct {
+	fields    map[string]*selection
+	hasFields bool // true if a selection set was present
+}
+
+// GraphQL lexer for the subset gh emits.
+type gqlTok struct {
+	kind string // ident, punct, string
+	val  string
+}
+
+func lexGQL(q string) []gqlTok {
+	var out []gqlTok
+	i := 0
+	for i < len(q) {
+		c := q[i]
+		switch {
+		case c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == ',':
+			i++
+		case c == '#':
+			for i < len(q) && q[i] != '\n' {
+				i++
+			}
+		case c == '"':
+			j := i + 1
+			for j < len(q) {
+				if q[j] == '\\' {
+					j += 2
+					continue
+				}
+				if q[j] == '"' {
+					break
+				}
+				j++
+			}
+			out = append(out, gqlTok{"string", q[i+1 : j]})
+			i = j + 1
+		case c == '{' || c == '}' || c == '(' || c == ')' || c == ':' || c == '!' || c == '[' || c == ']' || c == '=' || c == '@' || c == '.':
+			out = append(out, gqlTok{"punct", string(c)})
+			i++
+		default:
+			if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' {
+				j := i
+				for j < len(q) && ((q[j] >= 'a' && q[j] <= 'z') || (q[j] >= 'A' && q[j] <= 'Z') || (q[j] >= '0' && q[j] <= '9') || q[j] == '_') {
+					j++
+				}
+				out = append(out, gqlTok{"ident", q[i:j]})
+				i = j
+			} else {
+				i++
+			}
+		}
+	}
+	return out
+}
+
+// parseGQLSelections parses a query into named fragment definitions and the
+// root selection set (first operation).
+func parseGQLSelections(q string) (map[string]*selection, *selection) {
+	toks := lexGQL(q)
+	frags := map[string]*selection{}
+	var root *selection
+	pos := 0
+	peek := func() gqlTok {
+		if pos < len(toks) {
+			return toks[pos]
+		}
+		return gqlTok{}
+	}
+	next := func() gqlTok {
+		t := peek()
+		pos++
+		return t
+	}
+	var parseSet func() *selection
+	parseSet = func() *selection {
+		sel := &selection{fields: map[string]*selection{}, hasFields: true}
+		for pos < len(toks) {
+			t := next()
+			if t.kind == "punct" && t.val == "}" {
+				return sel
+			}
+			if t.kind == "punct" && t.val == "." {
+				// fragment spread: . . . Name
+				next()
+				next()
+				if peek().kind == "ident" {
+					fname := next().val
+					if fname == "on" {
+						if peek().kind == "ident" {
+							next()
+						}
+					} else {
+						sel.fields["..."+fname] = &selection{fields: map[string]*selection{}}
+					}
+				}
+				continue
+			}
+			if t.kind != "ident" {
+				continue
+			}
+			// skip directives
+			for peek().kind == "punct" && peek().val == "@" {
+				next()
+				if peek().kind == "ident" {
+					next()
+				}
+				if peek().kind == "punct" && peek().val == "(" {
+					depth := 0
+					for pos < len(toks) {
+						x := next()
+						if x.kind == "punct" && x.val == "(" {
+							depth++
+						} else if x.kind == "punct" && x.val == ")" {
+							depth--
+							if depth == 0 {
+								break
+							}
+						}
+					}
+				}
+			}
+			if t.val == "..." {
+				continue
+			}
+			if t.val == "on" {
+				if peek().kind == "ident" {
+					next()
+				}
+				continue
+			}
+			// skip field arguments
+			if peek().kind == "punct" && peek().val == "(" {
+				depth := 0
+				for pos < len(toks) {
+					x := next()
+					if x.kind == "punct" && x.val == "(" {
+						depth++
+					} else if x.kind == "punct" && x.val == ")" {
+						depth--
+						if depth == 0 {
+							break
+						}
+					}
+				}
+			}
+			name := t.val
+			// alias: response keys use the alias (e.g. "l000: label(...)")
+			if peek().kind == "punct" && peek().val == ":" {
+				next()
+				if peek().kind == "ident" {
+					next() // consume real field name; keep alias as response key
+				}
+			}
+			child := &selection{fields: map[string]*selection{}}
+			if peek().kind == "punct" && peek().val == "{" {
+				next()
+				child = parseSet()
+			}
+			sel.fields[name] = child
+		}
+		return sel
+	}
+	for pos < len(toks) {
+		t := next()
+		switch {
+		case t.kind == "punct" && t.val == "{":
+			if root == nil {
+				root = parseSet()
+			} else {
+				_ = parseSet()
+			}
+		case t.kind == "ident" && t.val == "fragment":
+			nameTok := next()
+			for pos < len(toks) && !(peek().kind == "punct" && peek().val == "{") {
+				next()
+			}
+			next()
+			frags[nameTok.val] = parseSet()
+		case t.kind == "ident" && t.val == "query":
+			// skip until operation selection set
+			for pos < len(toks) && !(peek().kind == "punct" && peek().val == "{") {
+				next()
+			}
+		case t.kind == "ident" && t.val == "mutation":
+			for pos < len(toks) && !(peek().kind == "punct" && peek().val == "{") {
+				next()
+			}
+		}
+	}
+	if root == nil {
+		root = &selection{fields: map[string]*selection{}}
+	}
+	// expand fragments used inside selection sets (store fragment names in fields["...name"])
+	expandFragments(root, frags)
+	return frags, root
+}
+
+func expandFragments(sel *selection, frags map[string]*selection) {
+	if sel == nil {
+		return
+	}
+	for k, v := range sel.fields {
+		if strings.HasPrefix(k, "...") {
+			name := strings.TrimPrefix(k, "...")
+			if f, ok := frags[name]; ok {
+				for fk, fv := range f.fields {
+					if _, exists := sel.fields[fk]; !exists {
+						sel.fields[fk] = fv
+					}
+				}
+			}
+			delete(sel.fields, k)
+			continue
+		}
+		expandFragments(v, frags)
+	}
+}
+
+func pruneBySel(v any, sel *selection) any {
 	switch x := v.(type) {
 	case map[string]any:
+		if sel == nil || len(sel.fields) == 0 {
+			return x // no selection info: keep as is
+		}
 		out := map[string]any{}
 		for k, val := range x {
-			if k == "__typename" || wanted[k] {
-				out[k] = pruneGQL(val, wanted)
+			if k == "__typename" {
+				out[k] = val
+				continue
+			}
+			fs, ok := sel.fields[k]
+			if !ok {
+				continue
+			}
+			if fs != nil && len(fs.fields) > 0 {
+				out[k] = pruneBySel(val, fs)
+			} else {
+				out[k] = val
 			}
 		}
 		return out
 	case []any:
 		out := make([]any, 0, len(x))
 		for _, e := range x {
-			out = append(out, pruneGQL(e, wanted))
+			out = append(out, pruneBySel(e, sel))
 		}
 		return out
 	default:
@@ -115,16 +346,13 @@ func pruneGQL(v any, wanted map[string]bool) any {
 }
 
 func filterGQLResponse(body []byte, query string) []byte {
-	wanted := map[string]bool{}
-	for _, m := range reIdent.FindAllString(query, -1) {
-		wanted[m] = true
-	}
 	var out map[string]any
 	if err := json.Unmarshal(body, &out); err != nil {
 		return body
 	}
+	_, root := parseGQLSelections(query)
 	if d, ok := out["data"]; ok {
-		out["data"] = pruneGQL(d, wanted)
+		out["data"] = pruneBySel(d, root)
 	}
 	b, err := json.Marshal(out)
 	if err != nil {
@@ -312,6 +540,43 @@ func (s *Server) graphql(w0 http.ResponseWriter, r *http.Request) {
 		writeGraphQL(w, map[string]any{"node": nil})
 		return
 	}
+	// RepositoryResolveMetadataIDs: gh resolves labels to IDs using inline args
+	// query: repository(owner:"o",name:"r"){ l000: label(name:"bug"){id,name} }
+	if strings.Contains(q, "RepositoryResolveMetadataIDs") {
+		reRepo := regexp.MustCompile(`repository\(owner:\s*"([^"]+)",\s*name:\s*"([^"]+)"\)`)
+		reLabel := regexp.MustCompile(`(\w+):\s*label\(name:\s*"([^"]+)"\)`)
+		m := reRepo.FindStringSubmatch(q)
+		if m == nil {
+			writeGraphQL(w, map[string]any{"repository": nil})
+			return
+		}
+		owner, name := m[1], m[2]
+		repoObj := map[string]any{}
+		for _, lm := range reLabel.FindAllStringSubmatch(q, -1) {
+			alias, label := lm[1], lm[2]
+			if l, err := s.st.GetLabel(owner, name, label); err == nil {
+				repoObj[alias] = map[string]any{"id": "L_" + l.Name, "name": l.Name}
+			} else {
+				repoObj[alias] = nil
+			}
+		}
+		writeGraphQL(w, map[string]any{"repository": repoObj})
+		return
+	}
+	// release / label mutations
+	if strings.Contains(q, "createRelease(") || strings.Contains(q, "updateRelease(") || strings.Contains(q, "deleteRelease(") {
+		s.gqlReleaseMutation(w, sub, q, vars)
+		return
+	}
+	if strings.Contains(q, "addLabelsToLabelable(") || strings.Contains(q, "removeLabelsFromLabelable(") ||
+		strings.Contains(q, "clearLabelsFromLabelable(") {
+		s.gqlLabelableMutation(w, sub, q, vars)
+		return
+	}
+	if strings.Contains(q, "createLabel(") || strings.Contains(q, "updateLabel(") || strings.Contains(q, "deleteLabel(") || strings.Contains(q, "cloneLabel(") {
+		s.gqlLabelMutation(w, sub, q, vars)
+		return
+	}
 	// issue mutations (gh issue create/comment/close/reopen)
 	if strings.Contains(q, "createIssue(") || strings.Contains(q, "updateIssue(") || strings.Contains(q, "addComment(") ||
 		strings.Contains(q, "closeIssue(") || strings.Contains(q, "reopenIssue(") {
@@ -365,6 +630,10 @@ func (s *Server) graphql(w0 http.ResponseWriter, r *http.Request) {
 			s.gqlIssue(w, eff, repo, q, str("number"))
 		case strings.Contains(q, "workflowRun(") || strings.Contains(q, "workflowRuns("):
 			s.gqlWorkflowRuns(w, repo, q)
+		case strings.Contains(q, "releases(") || strings.Contains(q, "releases{") || strings.Contains(q, "release("):
+			s.gqlReleases(w, eff, repo, q, vars)
+		case strings.Contains(q, "labels(") || strings.Contains(q, "labels{"):
+			s.gqlLabels(w, eff, repo, q, vars)
 		case strings.Contains(q, "ref(") || strings.Contains(q, "branches(") || strings.Contains(q, "defaultBranchRef") || strings.Contains(q, "object("):
 			s.gqlRepoMeta(w, eff, repo, q, vars)
 		default:
@@ -438,6 +707,7 @@ func (s *Server) gqlRepoObj(eff *Subaccount, repo Repo) map[string]any {
 		"repositoryTopics": map[string]any{"nodes": []any{}}, "latestRelease": nil,
 		"whitelisted": wl, "effectiveRole": eff.Role,
 		"mergeCommitAllowed": true, "rebaseMergeAllowed": true, "squashMergeAllowed": true, "deleteBranchOnMerge": false,
+		"homepageUrl": s.st.RepoHomepage(repo.Owner, repo.Name), "hasProjectsEnabled": false,
 		"viewerDefaultCommitEmail": "", "viewerDefaultMergeMethod": "MERGE", "isInOrganization": true,
 	}
 }
@@ -600,7 +870,9 @@ func (s *Server) gqlIssues(w http.ResponseWriter, eff *Subaccount, repo Repo, q 
 		if state != "" && state != "all" && st != state {
 			continue
 		}
-		nodes = append(nodes, s.gqlIssueObj(repo.Owner, repo.Name, n, title, body, st, author))
+		obj := s.gqlIssueObj(repo.Owner, repo.Name, n, title, body, st, author)
+		obj["labels"] = s.gqlIssueLabels(repo.Owner, repo.Name, n)
+		nodes = append(nodes, obj)
 	}
 	writeGraphQL(w, map[string]any{"repository": map[string]any{
 		"name": repo.Name, "nameWithOwner": repo.Owner + "/" + repo.Name, "owner": map[string]any{"login": repo.Owner},
@@ -629,6 +901,7 @@ func (s *Server) gqlIssue(w http.ResponseWriter, eff *Subaccount, repo Repo, q, 
 		return
 	}
 	obj := s.gqlIssueObj(repo.Owner, repo.Name, n, title, body, state, author)
+	obj["labels"] = s.gqlIssueLabels(repo.Owner, repo.Name, n)
 	rows, _ := s.st.DB.Query(`SELECT id,author,body FROM issue_comments WHERE owner=? AND name=? AND issue_number=? ORDER BY id`, repo.Owner, repo.Name, n)
 	var nodes []map[string]any
 	for rows.Next() {
@@ -748,6 +1021,15 @@ func (s *Server) gqlIssueMutation(w http.ResponseWriter, sub *Subaccount, q stri
 			writeGraphQL(w, nil, gqlError{Message: err.Error()})
 			return
 		}
+		if ids, ok := in["labelIds"].([]any); ok {
+			var names []string
+			for _, x := range ids {
+				if id, ok := x.(string); ok {
+					names = append(names, strings.TrimPrefix(id, "L_"))
+				}
+			}
+			s.st.SetIssueLabels(owner, name, n, names)
+		}
 		s.st.emitEvent("github.repo", "github.repo/"+owner+"/"+name, "issue_opened", map[string]any{"number": n, "title": title, "actor": eff.Login})
 		writeGraphQL(w, map[string]any{"createIssue": map[string]any{"issue": map[string]any{"id": gqlIssueID(owner, name, n), "number": n,
 			"url": s.host + "/" + owner + "/" + name + "/issues/" + strconv.Itoa(n), "title": title, "body": body, "state": "OPEN"}}})
@@ -789,6 +1071,15 @@ func (s *Server) gqlIssueMutation(w http.ResponseWriter, sub *Subaccount, q stri
 			body = v
 		}
 		_, _ = s.st.DB.Exec(`UPDATE issues SET title=?, body=?, state=?, updated_at=? WHERE owner=? AND name=? AND number=?`, title, body, state, nowRFC(), owner, name, num)
+		if ids, ok := in["labelIds"].([]any); ok {
+			var names []string
+			for _, x := range ids {
+				if id, ok := x.(string); ok {
+					names = append(names, strings.TrimPrefix(id, "L_"))
+				}
+			}
+			s.st.SetIssueLabels(owner, name, num, names)
+		}
 		s.st.emitEvent("github.repo", "github.repo/"+owner+"/"+name, "issue_updated", map[string]any{"number": num, "state": state, "actor": eff.Login})
 		writeGraphQL(w, map[string]any{"updateIssue": map[string]any{"issue": s.gqlIssueObj(owner, name, num, title, body, state, author)}})
 	case strings.Contains(q, "addComment("):
@@ -906,6 +1197,7 @@ func (s *Server) gqlIssueOrPR(w http.ResponseWriter, eff *Subaccount, repo Repo,
 	err := s.st.DB.QueryRow(`SELECT title,body,state,author FROM issues WHERE owner=? AND name=? AND number=?`, repo.Owner, repo.Name, n).Scan(&title, &body, &state, &author)
 	if err == nil {
 		obj := s.gqlIssueObj(repo.Owner, repo.Name, n, title, body, state, author)
+		obj["labels"] = s.gqlIssueLabels(repo.Owner, repo.Name, n)
 		obj["__typename"] = "Issue"
 		obj["number"] = n
 		obj["title"] = title
@@ -1067,5 +1359,366 @@ func (s *Server) gqlPRMutation(w http.ResponseWriter, sub *Subaccount, q string,
 		_, _ = s.st.DB.Exec(`UPDATE prs SET state='open', updated_at=? WHERE owner=? AND name=? AND number=?`, nowRFC(), owner, name, num)
 		s.st.emitEvent("github.repo", "github.repo/"+owner+"/"+name, "pr_reopened", map[string]any{"number": num, "actor": eff.Login})
 		writeGraphQL(w, map[string]any{"reopenPullRequest": map[string]any{"pullRequest": map[string]any{"id": gqlPRID(owner, name, num), "number": num, "state": "OPEN"}}})
+	}
+}
+
+// ---- releases ----
+
+func (s *Server) gqlReleases(w http.ResponseWriter, eff *Subaccount, repo Repo, q string, vars map[string]any) {
+	if strings.Contains(q, "release(tagName:") || strings.Contains(q, "release(") {
+		tag := ""
+		if v, ok := vars["tagName"].(string); ok {
+			tag = v
+		} else if v, ok := vars["tag"].(string); ok {
+			tag = v
+		}
+		rel, err := s.st.releaseByTag(repo.Owner, repo.Name, tag)
+		if err != nil {
+			// gh release view also asks for release(tagName: "") when looking up latest; return latest non-draft
+			if tag == "" {
+				rels, _ := s.st.releasesByRepo(repo.Owner, repo.Name)
+				if len(rels) > 0 {
+					rel, err = rels[0], nil
+				}
+			}
+			if err != nil {
+				writeGraphQL(w, map[string]any{"repository": map[string]any{
+					"name": repo.Name, "nameWithOwner": repo.Owner + "/" + repo.Name, "owner": map[string]any{"login": repo.Owner},
+					"release": nil}}, gqlError{Message: "release not found"})
+				return
+			}
+		}
+		writeGraphQL(w, map[string]any{"repository": map[string]any{
+			"name": repo.Name, "nameWithOwner": repo.Owner + "/" + repo.Name, "owner": map[string]any{"login": repo.Owner},
+			"release": s.gqlReleaseObj(rel, repo, false),
+		}})
+		return
+	}
+	rels, _ := s.st.releasesByRepo(repo.Owner, repo.Name)
+	var nodes []map[string]any
+	for i, rel := range rels {
+		nodes = append(nodes, s.gqlReleaseObj(rel, repo, i == 0))
+	}
+	writeGraphQL(w, map[string]any{"repository": map[string]any{
+		"name": repo.Name, "nameWithOwner": repo.Owner + "/" + repo.Name, "owner": map[string]any{"login": repo.Owner},
+		"releases": map[string]any{"nodes": nodes, "totalCount": len(nodes), "pageInfo": map[string]any{"hasNextPage": false, "endCursor": nil}},
+	}})
+}
+
+func (s *Server) gqlReleaseObj(rel Release, repo Repo, isLatest bool) map[string]any {
+	created := rel.CreatedAt
+	if created == "" {
+		created = "2026-01-01T00:00:00Z"
+	}
+	var published any = nil
+	if rel.PublishedAt != "" {
+		published = rel.PublishedAt
+	}
+	tag := map[string]any{"name": rel.TagName, "oid": RefSHA(s.st.RepoDir(repo.Owner, repo.Name), "refs/tags/"+rel.TagName)}
+	assets, _ := s.st.DB.Query(`SELECT id,file_name,size,content_type,download_count,created_at FROM release_assets WHERE owner=? AND name=? AND release_id=? ORDER BY id`, repo.Owner, repo.Name, rel.ID)
+	var anodes []map[string]any
+	if assets != nil {
+		for assets.Next() {
+			var id, size, dc int64
+			var fn, ct, ca string
+			if assets.Scan(&id, &fn, &size, &ct, &dc, &ca) == nil {
+				anodes = append(anodes, map[string]any{"id": "RA_" + strconv.FormatInt(id, 10), "name": fn, "size": size, "contentType": ct,
+					"downloadCount": dc, "createdAt": ca, "updatedAt": ca, "url": "", "downloadUrl": ""})
+			}
+		}
+		assets.Close()
+	}
+	if anodes == nil {
+		anodes = []map[string]any{}
+	}
+	assetsObj := map[string]any{"nodes": anodes, "totalCount": len(anodes)}
+	if strings.Contains("", "") { // placeholder to keep structure simple
+	}
+	return map[string]any{
+		"id": "REL_" + strconv.FormatInt(rel.ID, 10), "databaseId": rel.ID, "name": rel.Title, "tagName": rel.TagName,
+		"description": rel.Body, "isDraft": rel.Draft, "isPrerelease": rel.Prerelease, "isLatest": isLatest,
+		"createdAt": created, "publishedAt": published, "url": "",
+		"author": map[string]any{"login": rel.Author}, "tag": tag, "tagCommit": map[string]any{"oid": tag["oid"]},
+		"releaseAssets": assetsObj, "assets": assetsObj,
+		"body": rel.Body, "bodyHTML": "",
+		"targetCommitish": rel.TargetCommitish,
+	}
+}
+
+func (s *Server) gqlReleaseMutation(w http.ResponseWriter, sub *Subaccount, q string, vars map[string]any) {
+	in, _ := vars["input"].(map[string]any)
+	getS := func(k string) string {
+		if v, ok := in[k]; ok {
+			if x, ok := v.(string); ok {
+				return x
+			}
+		}
+		return ""
+	}
+	getB := func(k string) bool {
+		if v, ok := in[k]; ok {
+			x, _ := v.(bool)
+			return x
+		}
+		return false
+	}
+	switch {
+	case strings.Contains(q, "createRelease("):
+		owner, name := parseGqlRepoID(getS("repositoryId"))
+		if s.isExternal(owner, name) {
+			writeGraphQL(w, nil, gqlError{Message: "external repository " + owner + "/" + name + " is read-only"})
+			return
+		}
+		rel, err := s.st.CreateRelease(owner, name, getS("tagName"), getS("name"), getS("body"), "", sub.Login, getB("draft"), getB("prerelease"))
+		if err != nil {
+			writeGraphQL(w, nil, gqlError{Message: err.Error()})
+			return
+		}
+		writeGraphQL(w, map[string]any{"createRelease": map[string]any{"release": s.gqlReleaseObj(rel, Repo{Owner: owner, Name: name}, true)}})
+	case strings.Contains(q, "updateRelease("):
+		id := getS("releaseId")
+		rid, _ := strconv.ParseInt(strings.TrimPrefix(id, "REL_"), 10, 64)
+		owner, name, rel, ok := s.findReleaseByID(rid)
+		if !ok {
+			writeGraphQL(w, nil, gqlError{Message: "release not found"})
+			return
+		}
+		if s.isExternal(owner, name) {
+			writeGraphQL(w, nil, gqlError{Message: "external repository " + owner + "/" + name + " is read-only"})
+			return
+		}
+		upd := map[string]any{}
+		for _, k := range []string{"tagName", "name", "body", "tagCommitish"} {
+			if v, ok := in[k].(string); ok {
+				key := k
+				if k == "tagName" {
+					key = "tag_name"
+				}
+				if k == "tagCommitish" {
+					key = "target_commitish"
+				}
+				upd[key] = v
+			}
+		}
+		if v, ok := in["draft"].(bool); ok {
+			upd["draft"] = v
+		}
+		if v, ok := in["prerelease"].(bool); ok {
+			upd["prerelease"] = v
+		}
+		nrel, err := s.st.UpdateRelease(owner, name, rel.ID, upd)
+		if err != nil {
+			writeGraphQL(w, nil, gqlError{Message: err.Error()})
+			return
+		}
+		writeGraphQL(w, map[string]any{"updateRelease": map[string]any{"release": s.gqlReleaseObj(nrel, Repo{Owner: owner, Name: name}, true)}})
+	case strings.Contains(q, "deleteRelease("):
+		id := getS("releaseId")
+		rid, _ := strconv.ParseInt(strings.TrimPrefix(id, "REL_"), 10, 64)
+		owner, name, rel, ok := s.findReleaseByID(rid)
+		if !ok {
+			writeGraphQL(w, nil, gqlError{Message: "release not found"})
+			return
+		}
+		if s.isExternal(owner, name) {
+			writeGraphQL(w, nil, gqlError{Message: "external repository " + owner + "/" + name + " is read-only"})
+			return
+		}
+		if err := s.st.DeleteRelease(owner, name, rel.ID); err != nil {
+			writeGraphQL(w, nil, gqlError{Message: err.Error()})
+			return
+		}
+		writeGraphQL(w, map[string]any{"deleteRelease": map[string]any{"clientMutationId": nil}})
+	}
+}
+
+func (s *Server) findReleaseByID(id int64) (owner, name string, rel Release, ok bool) {
+	rows, err := s.st.DB.Query(`SELECT owner,name FROM releases WHERE id=?`, id)
+	if err != nil {
+		return "", "", Release{}, false
+	}
+	defer rows.Close()
+	if rows.Next() {
+		_ = rows.Scan(&owner, &name)
+		r, e := s.st.releaseByID(owner, name, id)
+		if e == nil {
+			return owner, name, r, true
+		}
+	}
+	return "", "", Release{}, false
+}
+
+// ---- labels ----
+
+func (s *Server) gqlIssueLabels(owner, name string, number int) map[string]any {
+	names := s.st.IssueLabels(owner, name, number)
+	var nodes []map[string]any
+	for _, n := range names {
+		if l, err := s.st.GetLabel(owner, name, n); err == nil {
+			nodes = append(nodes, map[string]any{"id": "L_" + l.Name, "name": l.Name, "color": l.Color, "description": l.Description})
+		}
+	}
+	if nodes == nil {
+		nodes = []map[string]any{}
+	}
+	return map[string]any{"nodes": nodes, "totalCount": len(nodes)}
+}
+
+func (s *Server) gqlLabels(w http.ResponseWriter, eff *Subaccount, repo Repo, q string, vars map[string]any) {
+	ls, _ := s.st.ListLabels(repo.Owner, repo.Name)
+	filter, _ := vars["query"].(string)
+	var nodes []map[string]any
+	for _, l := range ls {
+		if filter != "" && !strings.Contains(strings.ToLower(l.Name), strings.ToLower(filter)) {
+			continue
+		}
+		nodes = append(nodes, map[string]any{"id": "L_" + l.Name, "name": l.Name, "color": l.Color, "description": l.Description})
+	}
+	if nodes == nil {
+		nodes = []map[string]any{}
+	}
+	repoObj := s.gqlRepoObj(eff, repo)
+	repoObj["labels"] = map[string]any{"nodes": nodes, "totalCount": len(nodes), "pageInfo": map[string]any{"hasNextPage": false, "endCursor": nil}}
+	writeGraphQL(w, map[string]any{"repository": repoObj})
+}
+
+func (s *Server) gqlLabelMutation(w http.ResponseWriter, sub *Subaccount, q string, vars map[string]any) {
+	in, _ := vars["input"].(map[string]any)
+	getS := func(k string) string {
+		if v, ok := in[k]; ok {
+			if x, ok := v.(string); ok {
+				return x
+			}
+		}
+		return ""
+	}
+	switch {
+	case strings.Contains(q, "createLabel("):
+		owner, name := parseGqlRepoID(getS("repositoryId"))
+		if s.isExternal(owner, name) {
+			writeGraphQL(w, nil, gqlError{Message: "external repository " + owner + "/" + name + " is read-only"})
+			return
+		}
+		l, err := s.st.CreateLabel(owner, name, getS("name"), getS("color"), getS("description"), sub.Login)
+		if err != nil {
+			writeGraphQL(w, nil, gqlError{Message: err.Error()})
+			return
+		}
+		writeGraphQL(w, map[string]any{"createLabel": map[string]any{"label": map[string]any{"id": "L_" + l.Name, "name": l.Name, "color": l.Color, "description": l.Description}}})
+	case strings.Contains(q, "updateLabel("):
+		id := getS("id")
+		lname := strings.TrimPrefix(id, "L_")
+		var owner, name string
+		_ = s.st.DB.QueryRow(`SELECT owner,name FROM labels WHERE label_name=? LIMIT 1`, lname).Scan(&owner, &name)
+		if owner == "" {
+			writeGraphQL(w, nil, gqlError{Message: "label not found"})
+			return
+		}
+		if s.isExternal(owner, name) {
+			writeGraphQL(w, nil, gqlError{Message: "external repository is read-only"})
+			return
+		}
+		l, err := s.st.UpdateLabel(owner, name, lname, getS("name"), getS("color"), getS("description"), sub.Login)
+		if err != nil {
+			writeGraphQL(w, nil, gqlError{Message: err.Error()})
+			return
+		}
+		writeGraphQL(w, map[string]any{"updateLabel": map[string]any{"label": map[string]any{"id": "L_" + l.Name, "name": l.Name, "color": l.Color, "description": l.Description}}})
+	case strings.Contains(q, "deleteLabel("):
+		id := getS("id")
+		lname := strings.TrimPrefix(id, "L_")
+		var owner, name string
+		_ = s.st.DB.QueryRow(`SELECT owner,name FROM labels WHERE label_name=? LIMIT 1`, lname).Scan(&owner, &name)
+		if owner == "" {
+			writeGraphQL(w, nil, gqlError{Message: "label not found"})
+			return
+		}
+		if s.isExternal(owner, name) {
+			writeGraphQL(w, nil, gqlError{Message: "external repository is read-only"})
+			return
+		}
+		_ = s.st.DeleteLabel(owner, name, lname, sub.Login)
+		writeGraphQL(w, map[string]any{"deleteLabel": map[string]any{"clientMutationId": nil}})
+	}
+}
+
+// gqlLabelableMutation handles gh issue edit --add-label/--remove-label (and
+// the PR equivalents): addLabelsToLabelable / removeLabelsFromLabelable /
+// clearLabelsFromLabelable.
+func (s *Server) gqlLabelableMutation(w http.ResponseWriter, sub *Subaccount, q string, vars map[string]any) {
+	in, _ := vars["input"].(map[string]any)
+	id, _ := in["labelableId"].(string)
+	var owner, name string
+	var number int
+	switch {
+	case strings.HasPrefix(id, "I_"):
+		o, n, num, ok := parseObjID(strings.TrimPrefix(id, "I_"))
+		if !ok {
+			writeGraphQL(w, nil, gqlError{Message: "issue not found"})
+			return
+		}
+		owner, name, number = o, n, num
+	case strings.HasPrefix(id, "PR_"):
+		o, n, num, ok := parseObjID(strings.TrimPrefix(id, "PR_"))
+		if !ok {
+			writeGraphQL(w, nil, gqlError{Message: "pull request not found"})
+			return
+		}
+		owner, name, number = o, n, num
+	default:
+		writeGraphQL(w, nil, gqlError{Message: "unsupported labelable id " + id})
+		return
+	}
+	if s.isExternal(owner, name) {
+		writeGraphQL(w, nil, gqlError{Message: "external repository " + owner + "/" + name + " is read-only"})
+		return
+	}
+	eff := s.repoSub(sub, owner, name)
+	if roleLevel(eff.Role) < 20 {
+		writeGraphQL(w, nil, gqlError{Message: "developer role required (and repo must be whitelisted)"})
+		return
+	}
+	cur := s.st.IssueLabels(owner, name, number)
+	setLabels := func(names []string) {
+		s.st.SetIssueLabels(owner, name, number, names)
+	}
+	ids, _ := in["labelIds"].([]any)
+	switch {
+	case strings.Contains(q, "clearLabelsFromLabelable("):
+		setLabels(nil)
+		writeGraphQL(w, map[string]any{"clearLabelsFromLabelable": map[string]any{"clientMutationId": nil}})
+	case strings.Contains(q, "removeLabelsFromLabelable("):
+		rm := map[string]bool{}
+		for _, x := range ids {
+			if v, ok := x.(string); ok {
+				rm[strings.TrimPrefix(v, "L_")] = true
+			}
+		}
+		var out []string
+		for _, l := range cur {
+			if !rm[l] {
+				out = append(out, l)
+			}
+		}
+		setLabels(out)
+		writeGraphQL(w, map[string]any{"removeLabelsFromLabelable": map[string]any{"clientMutationId": nil}})
+	default: // addLabelsToLabelable
+		seen := map[string]bool{}
+		for _, l := range cur {
+			seen[l] = true
+		}
+		for _, x := range ids {
+			if v, ok := x.(string); ok {
+				l := strings.TrimPrefix(v, "L_")
+				if !seen[l] {
+					if _, err := s.st.GetLabel(owner, name, l); err == nil {
+						cur = append(cur, l)
+						seen[l] = true
+					}
+				}
+			}
+		}
+		setLabels(cur)
+		writeGraphQL(w, map[string]any{"addLabelsToLabelable": map[string]any{"clientMutationId": nil}})
 	}
 }

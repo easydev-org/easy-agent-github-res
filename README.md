@@ -88,6 +88,12 @@ gh run list|view|cancel|rerun
 gh api /repos/OWNER/REPO ...
 ```
 
+Additional supported commands:
+- `gh release list|view|create|edit|delete|upload|download` (assets stored under `<dir>/assets/`; tags auto-created on release create)
+- `gh label list|create|edit|delete|clone` (GitHub default labels seeded for new repos; issue labels usable via `gh issue create/edit --label`)
+- `gh repo edit` (allowlisted fields ONLY: `name` (rename), `description`, `homepage`, `default_branch`, `has_issues`, `has_wiki`, `has_projects`; any other field such as `visibility`, `topics`, merge settings is rejected with HTTP 422 `unsupported by github-proxy: repository field ...`)
+- `gh repo rename` (same allowlist; moves the bare repo and cascades metadata)
+
 Git push/pull uses the subaccount token (any username, password = token). New
 commits **must** be authored and committed as the pushing subaccount
 (`git config user.name "$LOGIN"` and `git config user.email "$LOGIN@github-proxy.local"`),

@@ -19,9 +19,10 @@ import (
 
 // Store is the SQLite metadata database + bare git repositories under Dir.
 type Store struct {
-	Dir string
-	DB  *sql.DB
-	mu  sync.Mutex
+	Dir  string
+	Host string
+	DB   *sql.DB
+	mu   sync.Mutex
 }
 
 const schema = `
@@ -124,6 +125,30 @@ CREATE TABLE IF NOT EXISTS whitelist (
   kind TEXT NOT NULL, value TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT (datetime('now')),
   PRIMARY KEY (kind, value)
 );
+CREATE TABLE IF NOT EXISTS releases (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, owner TEXT NOT NULL, name TEXT NOT NULL,
+  tag_name TEXT NOT NULL, title TEXT NOT NULL DEFAULT '', body TEXT NOT NULL DEFAULT '',
+  draft INTEGER NOT NULL DEFAULT 0, prerelease INTEGER NOT NULL DEFAULT 0,
+  target_commitish TEXT NOT NULL DEFAULT '', author TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL DEFAULT (datetime('now')), published_at TEXT NOT NULL DEFAULT '',
+  UNIQUE(owner, name, tag_name)
+);
+CREATE TABLE IF NOT EXISTS release_assets (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, owner TEXT NOT NULL, name TEXT NOT NULL,
+  release_id INTEGER NOT NULL, file_name TEXT NOT NULL, content_type TEXT NOT NULL DEFAULT 'application/octet-stream',
+  size INTEGER NOT NULL DEFAULT 0, path TEXT NOT NULL DEFAULT '', download_count INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE TABLE IF NOT EXISTS labels (
+  owner TEXT NOT NULL, name TEXT NOT NULL, label_name TEXT NOT NULL,
+  color TEXT NOT NULL DEFAULT 'ededed', description TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  PRIMARY KEY (owner, name, label_name)
+);
+CREATE TABLE IF NOT EXISTS issue_labels (
+  owner TEXT NOT NULL, name TEXT NOT NULL, issue_number INTEGER NOT NULL, label_name TEXT NOT NULL,
+  PRIMARY KEY (owner, name, issue_number, label_name)
+);
 CREATE TABLE IF NOT EXISTS search_cache (
   key TEXT PRIMARY KEY, response_json TEXT NOT NULL, fetched_at TEXT NOT NULL
 );
@@ -154,6 +179,22 @@ func Open(dir string) (*Store, error) {
 	if _, err := db.Exec(schema); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("schema: %w", err)
+	}
+	// lightweight migrations for repos columns added after v0.0.1
+	for _, col := range []struct{ name, def string }{
+		{"homepage", "TEXT NOT NULL DEFAULT ''"},
+		{"has_issues", "INTEGER NOT NULL DEFAULT 1"},
+		{"has_wiki", "INTEGER NOT NULL DEFAULT 0"},
+		{"has_projects", "INTEGER NOT NULL DEFAULT 0"},
+	} {
+		var cnt int
+		_ = db.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('repos') WHERE name=?`, col.name).Scan(&cnt)
+		if cnt == 0 {
+			if _, err := db.Exec(`ALTER TABLE repos ADD COLUMN ` + col.name + ` ` + col.def); err != nil {
+				db.Close()
+				return nil, fmt.Errorf("migrate repos.%s: %w", col.name, err)
+			}
+		}
 	}
 	return &Store{Dir: dir, DB: db}, nil
 }

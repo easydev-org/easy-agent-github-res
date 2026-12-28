@@ -32,7 +32,9 @@ func NewServer(st *Store, adminToken, host string) *Server {
 	if host == "" {
 		host = "http://127.0.0.1:8095"
 	}
-	return &Server{st: st, adminToken: adminToken, host: strings.TrimRight(host, "/"), locks: map[string]*sync.Mutex{}}
+	host = strings.TrimRight(host, "/")
+	st.Host = host
+	return &Server{st: st, adminToken: adminToken, host: host, locks: map[string]*sync.Mutex{}}
 }
 
 func (s *Server) Handler() http.Handler {
@@ -197,9 +199,11 @@ func (s *Server) hOrgRepos(w http.ResponseWriter, r *http.Request, sub *Subaccou
 			if err := rows.Scan(&owner, &name, &db, &desc); err != nil {
 				continue
 			}
+			hi, hw, hp := s.st.RepoFlags(owner, name)
 			out = append(out, map[string]any{
 				"id": name, "name": name, "full_name": owner + "/" + name, "owner": map[string]any{"login": owner},
 				"default_branch": db, "description": desc, "private": false,
+				"homepage": s.st.RepoHomepage(owner, name), "has_issues": hi, "has_wiki": hw, "has_projects": hp,
 				"html_url": s.host + "/" + owner + "/" + name, "clone_url": s.host + "/" + owner + "/" + name + ".git",
 			})
 		}
@@ -289,6 +293,58 @@ func (s *Server) hRepo(w http.ResponseWriter, r *http.Request, sub *Subaccount, 
 		return
 	}
 	if len(rest) == 0 {
+		if r.Method == http.MethodPatch {
+			if roleLevel(sub.Role) < 30 {
+				writeErr(w, 403, "maintainer role required (and repo must be whitelisted)")
+				return
+			}
+			// Strict field allowlist: gh repo edit only supports a small subset of
+			// repository settings; anything else is rejected explicitly (never
+			// silently ignored or forwarded).
+			allowed := map[string]bool{
+				"name": true, "description": true, "homepage": true, "default_branch": true,
+				"has_issues": true, "has_wiki": true, "has_projects": true,
+			}
+			var raw map[string]any
+			if err := json.NewDecoder(r.Body).Decode(&raw); err != nil {
+				writeErr(w, 400, "invalid json: "+err.Error())
+				return
+			}
+			for k := range raw {
+				if !allowed[k] {
+					writeErr(w, 422, "unsupported by github-proxy: repository field "+strconv.Quote(k)+" cannot be edited (supported: name, description, homepage, default_branch, has_issues, has_wiki, has_projects)")
+					return
+				}
+			}
+			var b struct {
+				Name          string  `json:"name"`
+				Description   *string `json:"description"`
+				Homepage      *string `json:"homepage"`
+				DefaultBranch *string `json:"default_branch"`
+				HasIssues     *bool   `json:"has_issues"`
+				HasWiki       *bool   `json:"has_wiki"`
+				HasProjects   *bool   `json:"has_projects"`
+			}
+			_ = json.NewDecoder(bytes.NewReader(mustMarshal(raw))).Decode(&b)
+			updated, err := s.st.UpdateRepo(owner, name, RepoUpdate{
+				Name: b.Name, Description: b.Description, Homepage: b.Homepage, DefaultBranch: b.DefaultBranch,
+				HasIssues: b.HasIssues, HasWiki: b.HasWiki, HasProjects: b.HasProjects,
+			}, sub.Login)
+			if err != nil {
+				writeErr(w, 422, err.Error())
+				return
+			}
+			hi, hw, hp := s.st.RepoFlags(owner, updated.Name)
+			writeJSON(w, 200, map[string]any{
+				"id": updated.Name, "name": updated.Name, "full_name": owner + "/" + updated.Name,
+				"owner": map[string]any{"login": owner}, "default_branch": updated.DefaultBranch,
+				"description": updated.Description, "homepage": s.st.RepoHomepage(owner, updated.Name),
+				"private": false, "has_issues": hi, "has_wiki": hw, "has_projects": hp,
+				"html_url": s.host + "/" + owner + "/" + updated.Name, "clone_url": s.host + "/" + owner + "/" + updated.Name + ".git",
+				"is_fork": false, "read_only": false, "source": "local",
+			})
+			return
+		}
 		if r.Method == http.MethodDelete {
 			if roleLevel(sub.Role) < 30 {
 				writeErr(w, 403, "maintainer role required (and repo must be whitelisted)")
@@ -302,7 +358,8 @@ func (s *Server) hRepo(w http.ResponseWriter, r *http.Request, sub *Subaccount, 
 		if r.Method == http.MethodGet {
 			writeJSON(w, 200, map[string]any{
 				"id": name, "name": name, "full_name": owner + "/" + name, "owner": map[string]any{"login": owner},
-				"default_branch": repo.DefaultBranch, "description": repo.Description, "private": false,
+				"default_branch": repo.DefaultBranch, "description": repo.Description, "homepage": s.st.RepoHomepage(owner, name),
+				"private": false, "has_issues": repoFlag(s, owner, name, 0), "has_wiki": repoFlag(s, owner, name, 1), "has_projects": repoFlag(s, owner, name, 2),
 				"html_url": s.host + "/" + owner + "/" + name, "clone_url": s.host + "/" + owner + "/" + name + ".git",
 				"whitelisted": s.st.RepoWhitelisted(owner, name), "effective_role": sub.Role,
 				"read_only": s.isExternal(owner, name), "is_fork": false, "fork": false,
@@ -340,6 +397,14 @@ func (s *Server) hRepo(w http.ResponseWriter, r *http.Request, sub *Subaccount, 
 		s.hContents(w, r, sub, owner, name, strings.Join(rest[1:], "/"))
 	case "git":
 		s.hGit(w, r, sub, owner, name, rest[1:])
+	case "labels":
+		s.hLabels(w, r, sub, owner, name, rest[1:])
+	case "releases":
+		if len(rest) >= 3 && rest[1] == "assets" {
+			s.hReleaseAsset(w, r, owner, name, atoi64(rest[2]))
+			return
+		}
+		s.hReleases(w, r, sub, owner, name, rest[1:])
 	case "pulls":
 		s.hPulls(w, r, sub, owner, name, rest[1:])
 	case "issues":
@@ -905,12 +970,28 @@ func (s *Server) hIssues(w http.ResponseWriter, r *http.Request, sub *Subaccount
 		return
 	}
 	if len(rest) == 1 && r.Method == http.MethodPatch {
+		if roleLevel(sub.Role) < 20 {
+			writeErr(w, 403, "developer role required")
+			return
+		}
 		var body struct {
-			State string `json:"state"`
+			State  string   `json:"state"`
+			Title  string   `json:"title"`
+			Body   string   `json:"body"`
+			Labels []string `json:"labels"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&body)
 		if body.State != "" {
 			_, _ = s.st.DB.Exec(`UPDATE issues SET state=?, updated_at=? WHERE owner=? AND name=? AND number=?`, body.State, nowRFC(), owner, name, n)
+		}
+		if body.Title != "" {
+			_, _ = s.st.DB.Exec(`UPDATE issues SET title=?, updated_at=? WHERE owner=? AND name=? AND number=?`, body.Title, nowRFC(), owner, name, n)
+		}
+		if body.Body != "" {
+			_, _ = s.st.DB.Exec(`UPDATE issues SET body=?, updated_at=? WHERE owner=? AND name=? AND number=?`, body.Body, nowRFC(), owner, name, n)
+		}
+		if body.Labels != nil {
+			s.st.SetIssueLabels(owner, name, n, body.Labels)
 		}
 		writeJSON(w, 200, map[string]any{"number": n, "state": body.State})
 		return
@@ -1873,3 +1954,16 @@ type responseWriter = http.ResponseWriter
 
 // isExternalPath reports whether a relative API path targets an external repo.
 func (s *Server) isExternalPath(owner, name string) bool { return s.st.RepoIsExternal(owner, name) }
+
+func mustMarshal(v any) []byte { b, _ := json.Marshal(v); return b }
+
+func repoFlag(s *Server, owner, name string, which int) bool {
+	hi, hw, hp := s.st.RepoFlags(owner, name)
+	switch which {
+	case 0:
+		return hi
+	case 1:
+		return hw
+	}
+	return hp
+}
