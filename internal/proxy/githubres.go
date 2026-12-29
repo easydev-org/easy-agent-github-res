@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"fmt"
 	"time"
 
 	"github.com/easydev-org/easy-agent-github-res/resources/github/githubres"
@@ -225,4 +226,84 @@ func (b *Backend) Snapshot(owner, name string) (githubres.Snapshot, error) {
 			Conclusion: v.Conclusion, URL: v.URL, DurationS: v.DurationS}
 	}
 	return out, nil
+}
+
+// ---------------- issues (Backend over Store) ----------------
+
+func (b *Backend) Issues(owner, name string) ([]githubres.Issue, error) {
+	rows, err := b.Store.DB.Query(`SELECT number,title,body,state,author FROM issues WHERE owner=? AND name=? ORDER BY number`, owner, name)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []githubres.Issue
+	for rows.Next() {
+		var it githubres.Issue
+		if err := rows.Scan(&it.Number, &it.Title, &it.Body, &it.State, &it.Author); err != nil {
+			return nil, err
+		}
+		out = append(out, it)
+	}
+	return out, rows.Err()
+}
+
+func (b *Backend) Issue(owner, name string, number int) (githubres.Issue, error) {
+	var it githubres.Issue
+	err := b.Store.DB.QueryRow(`SELECT number,title,body,state,author FROM issues WHERE owner=? AND name=? AND number=?`, owner, name, number).
+		Scan(&it.Number, &it.Title, &it.Body, &it.State, &it.Author)
+	if err != nil {
+		return it, fmt.Errorf("issue #%d not found", number)
+	}
+	return it, nil
+}
+
+func (b *Backend) CreateIssue(owner, name, title, body string) (githubres.Issue, error) {
+	n, _ := b.Store.nextCounter(owner, name, "issue")
+	_, err := b.Store.DB.Exec(`INSERT INTO issues(owner,name,number,title,body,author,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)`,
+		owner, name, n, title, body, "", nowRFC(), nowRFC())
+	if err != nil {
+		return githubres.Issue{}, err
+	}
+	return githubres.Issue{Number: n, Title: title, Body: body, State: "open"}, nil
+}
+
+func (b *Backend) CommentIssue(owner, name string, number int, body string) (githubres.Comment, error) {
+	if _, err := b.Issue(owner, name, number); err != nil {
+		return githubres.Comment{}, err
+	}
+	res, err := b.Store.DB.Exec(`INSERT INTO issue_comments(owner,name,issue_number,author,body,created_at) VALUES(?,?,?,?,?,?)`,
+		owner, name, number, "", body, nowRFC())
+	if err != nil {
+		return githubres.Comment{}, err
+	}
+	id, _ := res.LastInsertId()
+	return githubres.Comment{ID: id, Body: body, Kind: "comment"}, nil
+}
+
+func (b *Backend) SetIssueState(owner, name string, number int, state string) (githubres.Issue, error) {
+	if _, err := b.Issue(owner, name, number); err != nil {
+		return githubres.Issue{}, err
+	}
+	if _, err := b.Store.DB.Exec(`UPDATE issues SET state=?, updated_at=? WHERE owner=? AND name=? AND number=?`, state, nowRFC(), owner, name, number); err != nil {
+		return githubres.Issue{}, err
+	}
+	return b.Issue(owner, name, number)
+}
+
+func (b *Backend) IssueComments(owner, name string, number int) ([]githubres.Comment, error) {
+	rows, err := b.Store.DB.Query(`SELECT id,author,body FROM issue_comments WHERE owner=? AND name=? AND issue_number=? ORDER BY id`, owner, name, number)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []githubres.Comment
+	for rows.Next() {
+		var c githubres.Comment
+		if err := rows.Scan(&c.ID, &c.Author, &c.Body); err != nil {
+			return nil, err
+		}
+		c.Kind = "comment"
+		out = append(out, c)
+	}
+	return out, rows.Err()
 }

@@ -37,9 +37,24 @@ Local-only **github-proxy** + ARP GitHub resource service for easy-agent.
   `awaiting_github_token` and nothing touches the network.
 - **Outbound proxy**: `-github-proxy http://mihomo.infra.svc:7890` configures the HTTP(S)
   proxy used for all GitHub API calls (falls back to `HTTPS_PROXY`/`HTTP_PROXY`).
-- **ARP service** over NATS keeps the original resource types (`github.repo`,
-  `github.branch`, `github.pr`), roles, methods and event poller, now backed by the real
-  on-disk store.
+- **ARP service** over NATS exposes the resource types (`github.repo`,
+  `github.branch`, `github.pr`, `github.issue`), roles (maintainer/developer/watcher),
+  methods and the event poller, backed by the real on-disk store.
+- **Account permission model**: core binds each `(agent, github-res)` to exactly one
+  account id and injects it into every invoke; the ARP service's `AccountStore`
+  (`proxy.NewARPAccountStore(st)`, persisted in the proxy SQLite DB as
+  `arp_accounts`/`arp_account_resources` — separate from the `gh`-CLI `accounts`/
+  `subaccounts` tables) holds each account's resource list with roles, and the SDK
+  resolves `ctx.Role` from it. The provider never sees agent ids. Branch/PR/run
+  ownership is tracked per account id, so two accounts sharing the same repo (or the
+  same branch/PR resource) never leak or modify each other's objects. Events are routed
+  by account: repo-level events go to the repo resource with a role filter
+  (the event's fixed role set: watcher = `tag_created`; developer = `tag_created` +
+  PR/issue interaction events; maintainer = inbound `pr_opened`/`issue_opened`/
+  `issue_updated`), object events (branch/PR/issue) go to the object resource; the
+  dispatcher publishes only to accounts holding the target with a matching role and
+  core maps `account_id → agent_id`. There is no `watch_add`/`watch_remove`
+  subscription API; `notify_events` lists the fixed set for the caller's role.
 
 ## Run
 

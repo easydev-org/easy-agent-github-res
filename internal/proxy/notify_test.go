@@ -12,14 +12,20 @@ import (
 	"github.com/easydev-org/easy-agent-github-res/resources/github/githubres"
 )
 
-// runDispatcher runs a dispatcher against the store and returns delivered events.
+// runDispatcher runs a dispatcher against the store and returns delivered
+// events rendered as "eventType@resourceId" (role filters appended as
+// "[role1,role2]" when set).
 func runDispatcher(t *testing.T, st *Store) (*EventDispatcher, func() []string) {
 	t.Helper()
 	var mu sync.Mutex
 	var got []string
-	d := NewEventDispatcher(st, func(_ context.Context, rt, rid, evType string, payload any) error {
+	d := NewEventDispatcher(st, func(_ context.Context, rt, rid, evType string, payload any, roles []string) error {
 		mu.Lock()
-		got = append(got, evType+"@"+rid)
+		key := evType + "@" + rid
+		if len(roles) > 0 {
+			key += "[" + strings.Join(roles, ",") + "]"
+		}
+		got = append(got, key)
 		mu.Unlock()
 		return nil
 	}, 20*time.Millisecond, nil)
@@ -66,26 +72,23 @@ func TestWatcherNotifications(t *testing.T) {
 	}
 	// No role receives protected_branch_updated: protection only changes through
 	// maintainer's own merge (self-caused, audit log only).
-	for _, role := range []string{"watcher", "developer", "maintainer"} {
-		if got["protected_branch_updated@github.repo/acme/demo#"+role] != 0 {
-			t.Fatalf("%s must not receive protected_branch_updated: %v", role, evs)
+	for _, ev := range evs {
+		if strings.HasPrefix(ev, "protected_branch_updated@") {
+			t.Fatalf("must not receive protected_branch_updated: %v", evs)
 		}
 	}
-	// Tags go to watcher (release observer) and developer (needs releases);
-	// maintainer's own tag creation is not echoed back.
-	for _, role := range []string{"watcher", "developer"} {
-		if got["tag_created@github.repo/acme/demo#"+role] != 1 {
-			t.Fatalf("want one tag_created for #%s, got %v", role, evs)
-		}
+	// Tags go to the repo resource filtered to watcher+developer accounts (the
+	// maintainer's own tag creation is not echoed back).
+	if got["tag_created@github.repo/acme/demo[watcher,developer]"] != 1 {
+		t.Fatalf("want one tag_created to watcher+developer accounts, got %v", evs)
 	}
-	if got["tag_created@github.repo/acme/demo#maintainer"] != 0 {
-		t.Fatalf("maintainer must not receive self-caused tag_created: %v", evs)
-	}
-	// notify_events lists the fixed role set; watch_* methods no longer exist.
-	roles := arp.NewMemoryRoleStore()
-	roles.Set("github.repo", "github.repo/acme/demo#watcher", "watcher")
-	srv := arp.NewLocalServer(svc.ARP(), arp.Options{RoleStore: roles}, nil)
-	rp := srv.Dispatch(arp.Caller{}, "c2", "github.repo", "github.repo/acme/demo#watcher", "notify_events", []byte(`{}`), "c2", 5000)
+	// notify_events lists the fixed role set for the account's role; watch_*
+	// methods no longer exist.
+	accts := arp.NewMemoryAccountStore()
+	accts.PutAccount("acc-w")
+	_ = accts.PutResource("acc-w", arp.ResourceBinding{ResourceType: "github.repo", ResourceID: "github.repo/acme/demo", Role: "watcher"})
+	srv := arp.NewLocalServer(svc.ARP(), arp.Options{AccountStore: accts}, nil)
+	rp := srv.DispatchAccount(arp.Caller{}, "c2", "acc-w", "github.repo", "github.repo/acme/demo", "notify_events", []byte(`{}`), "c2", 5000)
 	if !rp.OK {
 		t.Fatalf("notify_events failed: %v", rp.Error)
 	}
@@ -99,7 +102,7 @@ func TestWatcherNotifications(t *testing.T) {
 	if !set["tag_created"] || set["tag_pushed"] || set["protected_branch_updated"] || set["pr_opened"] || set["branch_pushed"] {
 		t.Fatalf("watcher fixed event set wrong: %v", evlist)
 	}
-	rp = srv.Dispatch(arp.Caller{}, "c3", "github.repo", "github.repo/acme/demo#watcher", "watch_add", []byte(`{"events":["pr_opened"]}`), "c3", 5000)
+	rp = srv.DispatchAccount(arp.Caller{}, "c3", "acc-w", "github.repo", "github.repo/acme/demo", "watch_add", []byte(`{"events":["pr_opened"]}`), "c3", 5000)
 	if rp.OK {
 		t.Fatal("watch_add should be gone")
 	}
@@ -132,14 +135,12 @@ func TestUnprotectedDefaultBranchEmitsBranchPushed(t *testing.T) {
 	if got["branch_pushed@github.branch/acme/plain/main"] != 1 {
 		t.Fatalf("want one branch_pushed on branch resource, got %v", evs)
 	}
-	for _, role := range []string{"watcher", "developer", "maintainer"} {
-		if got["branch_pushed@github.repo/acme/plain#"+role] != 0 {
-			t.Fatalf("%s must not receive raw branch_pushed: %v", role, evs)
+	for _, ev := range evs {
+		if strings.HasPrefix(ev, "branch_pushed@github.repo/") {
+			t.Fatalf("raw branch_pushed must not fan out to repo resource: %v", evs)
 		}
-	}
-	for _, role := range []string{"watcher", "developer", "maintainer"} {
-		if got["protected_branch_updated@github.repo/acme/plain#"+role] != 0 {
-			t.Fatalf("unprotected branch emitted protected_branch_updated for #%s: %v", role, evs)
+		if strings.HasPrefix(ev, "protected_branch_updated@") {
+			t.Fatalf("unprotected branch emitted protected_branch_updated: %v", evs)
 		}
 	}
 }
@@ -242,30 +243,43 @@ func TestUnifiedEventsNoDuplicatesAndCoverage(t *testing.T) {
 	// maintainer only gets actionable inbound work: new PR + new/updated issue.
 	// Self-caused actions (own comment/review/merge/close/release/tag) are audit-only.
 	for _, evType := range []string{"issue_opened", "pr_opened"} {
-		key := evType + "@github.repo/acme/demo#maintainer"
+		key := evType + "@github.repo/acme/demo[maintainer]"
 		if counts[key] != 1 {
 			t.Errorf("event %s count = %d, want 1 (all=%v)", key, counts[key], counts)
 		}
 	}
 	for _, evType := range []string{"issue_commented", "issue_closed", "issue_reopened",
-		"pr_commented", "pr_review_submitted", "pr_merged", "release_published", "tag_created"} {
-		key := evType + "@github.repo/acme/demo#maintainer"
-		if counts[key] != 0 {
-			t.Errorf("maintainer must not get self-caused %s: %v", key, counts)
+		"pr_commented", "pr_review_submitted", "pr_merged", "release_published"} {
+		for _, suffix := range []string{"[maintainer]", "[watcher,developer]", "[developer,watcher]"} {
+			key := evType + "@github.repo/acme/demo" + suffix
+			if counts[key] != 0 {
+				t.Errorf("unexpected repo-wide %s: %v", key, counts)
+			}
 		}
 	}
+	// the release's tag goes to the watcher+developer role filter (not maintainer)
+	if counts["tag_created@github.repo/acme/demo[watcher,developer]"] != 1 {
+		t.Errorf("tag_created to watcher+developer = %d, want 1 (all=%v)", counts["tag_created@github.repo/acme/demo[watcher,developer]"], counts)
+	}
+	if counts["tag_created@github.repo/acme/demo[maintainer]"] != 0 {
+		t.Errorf("maintainer must not get self-caused tag_created: %v", counts)
+	}
 	for _, evType := range []string{"issue_opened", "issue_updated", "pr_opened", "pr_updated"} {
-		if counts[evType+"@github.repo/acme/demo#developer"] != 0 {
-			t.Errorf("developer must not get %s: %v", evType, counts)
+		for _, suffix := range []string{"[developer]", "[watcher,developer]", "[developer,watcher]"} {
+			if counts[evType+"@github.repo/acme/demo"+suffix] != 0 {
+				t.Errorf("developer must not get %s: %v", evType, counts)
+			}
 		}
 	}
 	// developer no longer gets repo-wide PR/issue interaction broadcasts;
-	// these are delivered through the PR/issue object resource (object grant).
+	// these are delivered through the PR/issue object resource.
 	for _, evType := range []string{"issue_commented", "issue_closed", "issue_reopened",
 		"pr_commented", "pr_review_submitted", "pr_merged"} {
-		key := evType + "@github.repo/acme/demo#developer"
-		if counts[key] != 0 {
-			t.Errorf("developer must not get repo-wide %s: %v", key, counts)
+		for _, suffix := range []string{"[developer]", "[watcher,developer]", "[developer,watcher]"} {
+			key := evType + "@github.repo/acme/demo" + suffix
+			if counts[key] != 0 {
+				t.Errorf("developer must not get repo-wide %s: %v", key, counts)
+			}
 		}
 	}
 	// object resources receive the PR/issue interaction events once each.
@@ -277,16 +291,20 @@ func TestUnifiedEventsNoDuplicatesAndCoverage(t *testing.T) {
 		}
 	}
 	// release_published is self-caused by maintainer: audit-only, no role fan-out.
-	if counts["release_published@github.repo/acme/demo#maintainer"] != 0 || counts["release_published@github.repo/acme/demo#developer"] != 0 {
-		t.Errorf("release_published should not fan out to roles: %v", counts)
+	for _, suffix := range []string{"[maintainer]", "[developer]", "[watcher,developer]", "[developer,watcher]"} {
+		if counts["release_published@github.repo/acme/demo"+suffix] != 0 {
+			t.Errorf("release_published should not fan out to roles: %v", counts)
+		}
 	}
 	// bob authored issue #1 and PR #1; alice commented/reviewed/merged -> bob is mentioned.
 	// user_mentioned is published only on the PR/issue object resource (no agent/role fan-out).
 	if counts["user_mentioned@github.pr/acme/demo/1"] != 2 {
 		t.Errorf("expected 2 user_mentioned on PR #1 object resource: %v", counts)
 	}
-	if counts["user_mentioned@github.repo/acme/demo#developer"] != 0 || counts["user_mentioned@github.repo/acme/demo#maintainer"] != 0 {
-		t.Errorf("user_mentioned must not fan out to repo role resources: %v", counts)
+	for _, suffix := range []string{"[developer]", "[maintainer]", "[watcher,developer]", "[developer,watcher]"} {
+		if counts["user_mentioned@github.repo/acme/demo"+suffix] != 0 {
+			t.Errorf("user_mentioned must not fan out to repo role resources: %v", counts)
+		}
 	}
 }
 
@@ -298,18 +316,19 @@ func TestEventDispatcherResumesCursor(t *testing.T) {
 	st.emitEvent("github.repo", "github.repo/acme/r", "repo_created", map[string]any{"actor": "a"})
 	st.emitEvent("github.repo", "github.repo/acme/r", "tag_created", map[string]any{"tag": "v1"})
 	var got []string
-	d := NewEventDispatcher(st, func(_ context.Context, rt, rid, ev string, _ any) error {
+	d := NewEventDispatcher(st, func(_ context.Context, rt, rid, ev string, _ any, _ []string) error {
 		got = append(got, ev)
 		return nil
 	}, 20*time.Millisecond, nil)
 	d.Drain(context.Background())
-	// repo_created -> audit-only; tag_created -> watcher + developer => 2 deliveries.
-	if len(got) != 2 {
+	// repo_created -> audit-only; tag_created -> one target (repo resource with
+	// a role filter) => 1 delivery.
+	if len(got) != 1 || got[0] != "tag_created" {
 		t.Fatalf("first drain got %v", got)
 	}
 	// new dispatcher (simulating restart) reads cursor and ignores old events
 	got = nil
-	d2 := NewEventDispatcher(st, func(_ context.Context, rt, rid, ev string, _ any) error {
+	d2 := NewEventDispatcher(st, func(_ context.Context, rt, rid, ev string, _ any, _ []string) error {
 		got = append(got, ev)
 		return nil
 	}, 20*time.Millisecond, nil)
@@ -319,13 +338,8 @@ func TestEventDispatcherResumesCursor(t *testing.T) {
 	}
 	st.emitEvent("github.repo", "github.repo/acme/r", "tag_created", map[string]any{"tag": "v2"})
 	d2.Drain(context.Background())
-	if len(got) != 2 {
+	if len(got) != 1 || got[0] != "tag_created" {
 		t.Fatalf("after new event got %v", got)
-	}
-	for _, ev := range got {
-		if ev != "tag_created" {
-			t.Fatalf("unexpected event %v", got)
-		}
 	}
 }
 
@@ -413,7 +427,7 @@ func TestActionRunRouting(t *testing.T) {
 	}
 	protTargets := EventTargets("github.repo", "github.repo/acme/demo", "action_run_completed",
 		map[string]any{"run_id": 1, "ref": "main"})
-	if len(protTargets) != 1 || protTargets[0].RID != "github.repo/acme/demo#maintainer" {
+	if len(protTargets) != 1 || protTargets[0].RID != "github.repo/acme/demo" || len(protTargets[0].Roles) != 1 || protTargets[0].Roles[0] != "maintainer" {
 		t.Fatalf("protected branch action target = %+v", protTargets)
 	}
 }

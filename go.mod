@@ -3,7 +3,8 @@ module github.com/easydev-org/easy-agent-github-res
 go 1.24
 
 require (
-	github.com/easydev-org/easy-agent-core v0.0.12
+	github.com/easydev-org/easy-agent-core v0.0.15
+	github.com/graphql-go/graphql v0.8.1
 	github.com/nats-io/nats.go v1.39.1
 	modernc.org/sqlite v1.34.5
 )
@@ -11,7 +12,6 @@ require (
 require (
 	github.com/dustin/go-humanize v1.0.1 // indirect
 	github.com/google/uuid v1.6.0 // indirect
-	github.com/graphql-go/graphql v0.8.1 // indirect
 	github.com/klauspost/compress v1.18.0 // indirect
 	github.com/mattn/go-isatty v0.0.20 // indirect
 	github.com/nats-io/nkeys v0.4.10 // indirect

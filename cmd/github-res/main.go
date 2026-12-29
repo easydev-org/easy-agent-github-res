@@ -149,7 +149,8 @@ func main() {
 		} else {
 			defer nc.Close()
 			svc := githubres.New(githubres.Options{Backend: proxy.NewBackend(st), PollEvery: *poll, RunPoll: *runPoll})
-			as := arp.NewServer(svc.ARP(), arp.Options{NATSConn: nc})
+			accts := proxy.NewARPAccountStore(st)
+			as := arp.NewServer(svc.ARP(), arp.Options{NATSConn: nc, AccountStore: accts})
 			svc.SetNotifier(func(c context.Context, rt, rid, evType string, payload any) error {
 				return as.NotifyEvent(c, rt, rid, evType, payload)
 			})
@@ -157,8 +158,16 @@ func main() {
 			// each new event to ARP. Every write path (REST/GraphQL/hooks/ARP)
 			// records into that table; the poller does too. Exactly one delivery
 			// path, no duplicates.
-			disp := proxy.NewEventDispatcher(st, func(c context.Context, rt, rid, evType string, payload any) error {
-				return as.NotifyEvent(c, rt, rid, evType, payload)
+			// Account model: the SDK fills account_ids from the AccountStore
+			// (every account holding the target resource); when the event target
+			// carries a role filter (repo-level events), restrict delivery to the
+			// accounts whose role on that resource is in the event's role set.
+			disp := proxy.NewEventDispatcher(st, func(c context.Context, rt, rid, evType string, payload any, roles []string) error {
+				targets := accts.AccountsForResourceWithRoles(rt, rid, roles)
+				if len(targets) == 0 {
+					return nil // nobody holds it with a matching role; keep the audit row only
+				}
+				return as.NotifyEvent(c, rt, rid, evType, payload, targets...)
 			}, 500*time.Millisecond, slog.Default())
 			st.EventsWaker = disp.Wake
 			disp.Start(ctx)

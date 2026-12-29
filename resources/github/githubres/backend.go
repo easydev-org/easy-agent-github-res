@@ -39,6 +39,12 @@ type Backend interface {
 	Comments(owner, name string, number int) ([]Comment, error)
 	Reviews(owner, name string, number int) ([]Review, error)
 	Snapshot(owner, name string) (Snapshot, error)
+	Issues(owner, name string) ([]Issue, error)
+	Issue(owner, name string, number int) (Issue, error)
+	CreateIssue(owner, name, title, body string) (Issue, error)
+	CommentIssue(owner, name string, number int, body string) (Comment, error)
+	SetIssueState(owner, name string, number int, state string) (Issue, error)
+	IssueComments(owner, name string, number int) ([]Comment, error)
 }
 
 type Repo struct {
@@ -77,6 +83,14 @@ type PR struct {
 	MergeSHA  string `json:"merge_sha,omitempty"`
 	Comments  int    `json:"comments,omitempty"`
 }
+type Issue struct {
+	Number int    `json:"number"`
+	Title  string `json:"title"`
+	Body   string `json:"body,omitempty"`
+	State  string `json:"state"` // open|closed
+	Author string `json:"author,omitempty"`
+}
+
 type Comment struct {
 	ID     int64  `json:"id"`
 	Author string `json:"author,omitempty"`
@@ -129,6 +143,9 @@ type fakeRepo struct {
 	reviews    map[int][]Review
 	runs       map[int64]*ActionRun
 	runStarted map[int64]time.Time
+	issues     map[int]*Issue
+	issueCmts  map[int][]Comment
+	nextIssue  int
 }
 
 func NewFake() *Fake {
@@ -147,7 +164,8 @@ func (f *Fake) Seed(owner, name, defaultBranch string, protected ...string) {
 		r = &fakeRepo{repo: Repo{Owner: owner, Name: name, DefaultBranch: defaultBranch},
 			branches: map[string]string{}, tags: map[string]string{}, protected: map[string][]string{},
 			prs: map[int]*PR{}, comments: map[int][]Comment{}, reviews: map[int][]Review{},
-			runs: map[int64]*ActionRun{}, runStarted: map[int64]time.Time{}, owned: map[string]string{}}
+			runs: map[int64]*ActionRun{}, runStarted: map[int64]time.Time{}, owned: map[string]string{},
+			issues: map[int]*Issue{}, issueCmts: map[int][]Comment{}}
 		f.repos[key] = r
 	}
 	if _, ok := r.branches[defaultBranch]; !ok {
@@ -585,3 +603,88 @@ func (f *Fake) Snapshot(owner, name string) (Snapshot, error) {
 }
 
 var _ = context.Background
+
+// ---------------- issues (Fake) ----------------
+
+func (f *Fake) Issues(owner, name string) ([]Issue, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	r, err := f.get(owner, name)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]Issue, 0, len(r.issues))
+	for _, it := range r.issues {
+		out = append(out, *it)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Number < out[j].Number })
+	return out, nil
+}
+
+func (f *Fake) Issue(owner, name string, number int) (Issue, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	r, err := f.get(owner, name)
+	if err != nil {
+		return Issue{}, err
+	}
+	it := r.issues[number]
+	if it == nil {
+		return Issue{}, fmt.Errorf("issue #%d not found", number)
+	}
+	return *it, nil
+}
+
+func (f *Fake) CreateIssue(owner, name, title, body string) (Issue, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	r, err := f.get(owner, name)
+	if err != nil {
+		return Issue{}, err
+	}
+	r.nextIssue++
+	it := &Issue{Number: r.nextIssue, Title: title, Body: body, State: "open"}
+	r.issues[it.Number] = it
+	return *it, nil
+}
+
+func (f *Fake) CommentIssue(owner, name string, number int, body string) (Comment, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	r, err := f.get(owner, name)
+	if err != nil {
+		return Comment{}, err
+	}
+	if r.issues[number] == nil {
+		return Comment{}, fmt.Errorf("issue #%d not found", number)
+	}
+	f.nextCmt++
+	c := Comment{ID: f.nextCmt, Body: body, Kind: "comment"}
+	r.issueCmts[number] = append(r.issueCmts[number], c)
+	return c, nil
+}
+
+func (f *Fake) SetIssueState(owner, name string, number int, state string) (Issue, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	r, err := f.get(owner, name)
+	if err != nil {
+		return Issue{}, err
+	}
+	it := r.issues[number]
+	if it == nil {
+		return Issue{}, fmt.Errorf("issue #%d not found", number)
+	}
+	it.State = state
+	return *it, nil
+}
+
+func (f *Fake) IssueComments(owner, name string, number int) ([]Comment, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	r, err := f.get(owner, name)
+	if err != nil {
+		return nil, err
+	}
+	return append([]Comment(nil), r.issueCmts[number]...), nil
+}

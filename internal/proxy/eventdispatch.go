@@ -28,8 +28,11 @@ import (
 )
 
 // NotifyFunc publishes one ARP event. resourceType/resourceID are the
-// normalized ARP resource ids; payload is the event payload map.
-type NotifyFunc func(ctx context.Context, resourceType, resourceID, eventType string, payload any) error
+// normalized ARP resource ids; payload is the event payload map. roles, when
+// non-empty, restricts delivery to accounts holding that resource with one of
+// those roles (per-role event sets under the account model); empty means every
+// account holding the resource.
+type NotifyFunc func(ctx context.Context, resourceType, resourceID, eventType string, payload any, roles []string) error
 
 // EventDispatcher tails the events table and publishes to ARP.
 type EventDispatcher struct {
@@ -157,7 +160,7 @@ func (d *EventDispatcher) Drain(ctx context.Context) {
 				targets := EventTargets(rt, rid, evType, payload)
 				failed := false
 				for _, t := range targets {
-					if err := d.notify(ctx, t.RT, t.RID, evType, payload); err != nil {
+					if err := d.notify(ctx, t.RT, t.RID, evType, payload, t.Roles); err != nil {
 						d.log.Warn("arp event dispatch failed", "seq", seq, "type", evType, "target", t.RID, "err", err)
 						failed = true
 						break
@@ -179,7 +182,7 @@ func (d *EventDispatcher) Drain(ctx context.Context) {
 									}
 								}
 							}
-							if err := d.notify(ctx, child.RT, child.RID, "user_mentioned", mp); err != nil {
+							if err := d.notify(ctx, child.RT, child.RID, "user_mentioned", mp, nil); err != nil {
 								d.log.Warn("arp mention dispatch failed", "seq", seq, "target", child.RID, "err", err)
 								failed = true
 							}
@@ -205,31 +208,26 @@ func (d *EventDispatcher) Drain(ctx context.Context) {
 
 // ---- ARP resource id + event normalization ----
 
-// Role-bound notification model.
+// Role-bound notification model (account model).
 //
-// Instead of per-agent event subscriptions, each repository has (up to) three
-// fixed notification resource ids — one per role:
+// Events are routed to ARP resources; core binds each (agent, service) to one
+// account and the provider's AccountStore knows which accounts hold a
+// resource and with which role. There are no per-agent subscriptions
+// (watch_add/remove were removed).
 //
-//	github.repo/<owner>/<repo>#maintainer
-//	github.repo/<owner>/<repo>#developer
-//	github.repo/<owner>/<repo>#watcher
+// Repo-level events go to the repo resource github.repo/<owner>/<repo> with a
+// role filter (the event's role set): only accounts holding the repo with one
+// of those roles receive it. The three role sets are independent: maintainer's
+// superset is in *permissions*, not in notification events.
 //
-// Agents hold a grant on the resource for their role and receive exactly that
-// role's fixed event set. Every stored event is delivered to each role whose
-// set contains the event (payload is the same; resource_id identifies the
-// role). There is no watch_add / watch_remove.
-//
-// The three role sets are independent: maintainer's superset is in *permissions*,
-// not in notification events. Each role only gets the events it is responsible
-// for (plus its own object-resource grants for branch/PR/issue/action objects).
-//
-// Object-resource events (not repo role sets):
+// Object-resource events (no role filter — every account holding the object
+// resource receives them):
 //   - github.branch/<o>/<r>/<branch>: branch_created/pushed/deleted, action runs
-//     on non-protected branches (delivered to the branch grant holder/creator)
+//     on non-protected branches (held by the branch creator's account)
 //   - github.pr/<o>/<r>/<n>: PR events and action runs for that PR
 //   - github.issue/<o>/<r>/<n>: issue events
 //   - user_mentioned: only on the PR/issue object resource, for the author
-//   - action runs on protected branches/tags: maintainer (repo-level release ops)
+//   - action runs on protected branches/tags: repo resource with role maintainer
 
 // RoleEventSet returns the fixed events delivered to a role resource.
 func RoleEventSet(role string) map[string]bool {
@@ -266,7 +264,8 @@ func RoleEventSet(role string) map[string]bool {
 	return map[string]bool{}
 }
 
-// RoleResourceID returns the fixed notification resource id for (repo, role).
+// RoleResourceID returns the legacy role-suffixed id. Kept only for parsing
+// tolerance; event routing uses the plain repo resource with a role filter.
 func RoleResourceID(repoResourceID, role string) string {
 	return repoResourceID + "#" + role
 }
@@ -282,20 +281,25 @@ func RolesForEvent(evType string) []string {
 	return out
 }
 
-// EventTarget is one ARP resource an event is published to.
+// EventTarget is one ARP resource an event is published to. Roles, when
+// non-empty, restricts delivery to accounts holding the resource with one of
+// those roles.
 type EventTarget struct {
-	RT  string
-	RID string
+	RT    string
+	RID   string
+	Roles []string
 }
 
 // EventTargets returns all ARP resources an event should be published to.
 //
-// Routing model (no agents involved, only resources):
-//   - repo role resources github.repo/<o>/<r>#maintainer|#developer|#watcher
-//     receive every event in their fixed role set (repo-wide fan-out);
+// Routing model (no agents involved, only resources/accounts):
+//   - repo-level events go to the repo resource github.repo/<o>/<r> with the
+//     event's role set as filter; only accounts holding the repo with one of
+//     those roles receive the event;
 //   - the object's own resource — github.pr/<o>/<r>/<n> or
-//     github.issue/<o>/<r>/<n> — receives the object's events; core delivers
-//     it to whoever holds the grant on that resource (its author/opener).
+//     github.issue/<o>/<r>/<n> — receives the object's events; every account
+//     holding that object resource receives them (no role filter);
+//   - branch lifecycle events go to the branch resource (held by the creator).
 //
 // Events on child resources (stored with rt=github.repo in the events table)
 // are still resolved to the child resource id from owner/name/number.
@@ -305,19 +309,17 @@ func EventTargets(rt, rid, evType string, payload any) []EventTarget {
 		return nil
 	}
 	var out []EventTarget
-	// External mirrors: read-only; only maintainer sees mirror metadata events.
+	// External mirrors: read-only; only maintainer accounts see mirror events.
 	if m, ok := payload.(map[string]any); ok {
 		if ro, _ := m["read_only"].(bool); ro {
 			if RoleEventSet("maintainer")[evType] {
-				return []EventTarget{{"github.repo", RoleResourceID(repoRID, "maintainer")}}
+				return []EventTarget{{"github.repo", repoRID, []string{"maintainer"}}}
 			}
 			return nil
 		}
 	}
-	// Branch lifecycle events belong to the branch resource itself (granted to
-	// the branch creator/owner), never fanned out to repo role resources.
-	// Maintainer does not get every developer branch push; protected branch
-	// updates are separate repo-wide events.
+	// Branch lifecycle events belong to the branch resource itself (held by
+	// the branch creator's account), never fanned out to repo role filters.
 	if strings.HasPrefix(evType, "branch_") {
 		if child, ok := branchResourceID(repoRID, rid, payload); ok {
 			return []EventTarget{child}
@@ -326,20 +328,24 @@ func EventTargets(rt, rid, evType string, payload any) []EventTarget {
 	}
 	// Action runs are object-scoped: a PR run goes to the PR resource, a
 	// non-protected branch run to that branch resource, and only protected
-	// branch / tag runs go to the maintainer role resource.
+	// branch / tag runs go to the repo resource with the maintainer role.
 	if strings.HasPrefix(evType, "action_run_") {
 		return actionRunTargets(repoRID, payload)
 	}
-	// PR/issue interaction events are scoped to the object: the developer role
-	// resource does NOT receive a repo-wide broadcast of every comment/close on
-	// every PR/issue. The author/owner receives them via the object resource
-	// grant; maintainer still gets the repo-level view for review/merge.
+	// PR/issue interaction events are scoped to the object: no repo-wide
+	// developer broadcast. The author receives them via the object resource
+	// (held by the author's account); maintainer accounts still get the
+	// repo-level view for review/merge.
 	objectScoped := isObjectScopedEvent(evType)
+	var roles []string
 	for _, r := range RolesForEvent(evType) {
 		if objectScoped && r == "developer" {
 			continue
 		}
-		out = append(out, EventTarget{"github.repo", RoleResourceID(repoRID, r)})
+		roles = append(roles, r)
+	}
+	if len(roles) > 0 {
+		out = append(out, EventTarget{"github.repo", repoRID, roles})
 	}
 	// Object-scoped resource (PR / issue): events carry its number.
 	if child, ok := objectResourceID(repoRID, evType, payload); ok {
@@ -374,9 +380,9 @@ func objectResourceID(repoRID, evType string, payload any) (EventTarget, bool) {
 	}
 	switch {
 	case strings.HasPrefix(evType, "pr_"):
-		return EventTarget{"github.pr", "github.pr/" + owner + "/" + name + "/" + strconv.Itoa(num)}, true
+		return EventTarget{"github.pr", "github.pr/" + owner + "/" + name + "/" + strconv.Itoa(num), nil}, true
 	case strings.HasPrefix(evType, "issue_"):
-		return EventTarget{"github.issue", "github.issue/" + owner + "/" + name + "/" + strconv.Itoa(num)}, true
+		return EventTarget{"github.issue", "github.issue/" + owner + "/" + name + "/" + strconv.Itoa(num), nil}, true
 	}
 	return EventTarget{}, false
 }
@@ -403,21 +409,21 @@ func actionRunTargets(repoRID string, payload any) []EventTarget {
 	owner, name := parts[0], parts[1]
 	m, _ := payload.(map[string]any)
 	if m == nil {
-		return []EventTarget{{"github.repo", RoleResourceID(repoRID, "maintainer")}}
+		return []EventTarget{{"github.repo", repoRID, []string{"maintainer"}}}
 	}
 	if n := payloadInt(m["pr_number"]); n > 0 {
-		return []EventTarget{{"github.pr", "github.pr/" + owner + "/" + name + "/" + strconv.Itoa(n)}}
+		return []EventTarget{{"github.pr", "github.pr/" + owner + "/" + name + "/" + strconv.Itoa(n), nil}}
 	}
 	ref, _ := m["ref"].(string)
 	ref = strings.TrimPrefix(ref, "refs/heads/")
 	ref = strings.TrimPrefix(ref, "refs/tags/")
 	if ref == "" {
-		return []EventTarget{{"github.repo", RoleResourceID(repoRID, "maintainer")}}
+		return []EventTarget{{"github.repo", repoRID, []string{"maintainer"}}}
 	}
 	if isProtectedRef(owner, name, ref) {
-		return []EventTarget{{"github.repo", RoleResourceID(repoRID, "maintainer")}}
+		return []EventTarget{{"github.repo", repoRID, []string{"maintainer"}}}
 	}
-	return []EventTarget{{"github.branch", "github.branch/" + owner + "/" + name + "/" + ref}}
+	return []EventTarget{{"github.branch", "github.branch/" + owner + "/" + name + "/" + ref, nil}}
 }
 
 // isProtectedRef reports whether ref is a protected branch or tag for the repo.
@@ -463,7 +469,7 @@ func branchResourceID(repoRID, rid string, payload any) (EventTarget, bool) {
 	if branch == "" {
 		return EventTarget{}, false
 	}
-	return EventTarget{"github.branch", "github.branch/" + owner + "/" + name + "/" + branch}, true
+	return EventTarget{"github.branch", "github.branch/" + owner + "/" + name + "/" + branch, nil}, true
 }
 
 func repoResourceOf(rt, rid string) string {

@@ -19,16 +19,21 @@ const (
 	RepoType   = "github.repo"
 	BranchType = "github.branch"
 	PRType     = "github.pr"
+	IssueType  = "github.issue"
 )
 
 // Resource id conventions:
 //
 //	github.repo/<owner>/<repo>              repo resource; its role is maintainer|developer|watcher
-//	github.repo/<owner>/<repo>#<principal>  per-role binding for the same repo (role differs)
-//	github.branch/<owner>/<repo>/<branch>   a branch resource (granted to its creator = owner)
-//	github.pr/<owner>/<repo>/<number>       a PR resource (granted to its opener)
+//	github.branch/<owner>/<repo>/<branch>   a branch resource (added to its creator's account)
+//	github.pr/<owner>/<repo>/<number>       a PR resource (added to its opener's account)
+//	github.issue/<owner>/<repo>/<number>    an issue resource (added to its author's account)
 //
-// The provider only ever sees these resource ids; it never sees agent ids.
+// The provider never sees agent ids: core binds each (agent, service) to one
+// account id, injects it into every invoke, and the SDK resolves ctx.Role from
+// the account's resource list in the AccountStore. Ownership ("my branches")
+// is tracked per account id too, so two accounts sharing a repo never see or
+// modify each other's objects.
 type Service struct {
 	be     Backend
 	svc    *arp.Service
@@ -36,9 +41,7 @@ type Service struct {
 
 	mu        sync.Mutex
 	repos     map[string]*repoState // "owner/repo" -> state
-	events    map[string][]string   // resource_id -> subscribed event types
-	owners    map[string]string     // branch key "owner/repo#branch" -> owner principal marker (not used for auth; grant is in core)
-	branches  map[string][]string   // resource_id -> branches created via this service? (kept minimal)
+	branches  map[string][]string   // account_id + "\x00" + repo_resource_id -> branches created via this service by that account
 	protSetup map[string][]string
 }
 
@@ -74,27 +77,33 @@ func New(opt Options) *Service {
 	if opt.Log == nil {
 		opt.Log = slog.Default()
 	}
-	s := &Service{be: opt.Backend, repos: map[string]*repoState{}, events: map[string][]string{},
-		owners: map[string]string{}, branches: map[string][]string{}, protSetup: map[string][]string{}}
+	s := &Service{be: opt.Backend, repos: map[string]*repoState{},
+		branches: map[string][]string{}, protSetup: map[string][]string{}}
 	s.poller = NewPoller(s, opt.PollEvery, opt.Log)
 	svc := arp.New(ServiceID, "0.0.1")
 	svc.Description = "GitHub repository resource service: branches, PRs, tags, actions with maintainer/developer/watcher roles."
 
 	svc.Resource(arp.ResourceType{Type: RepoType, Stateful: true,
-		Description: "A GitHub repository. Resource id: github.repo/<owner>/<repo> (optionally #<scope> for per-agent role bindings)."})
+		Description: "A GitHub repository. Resource id: github.repo/<owner>/<repo>."})
 	svc.Roles(RepoType, map[string]arp.Role{
 		"maintainer": {Level: 30, Description: "listen to all events; merge PRs, create/delete tags, run actions, delete branches; cannot push protected branches and cannot modify other owners' branches"},
 		"developer":  {Level: 20, Description: "covers watcher; create/own non-protected branches, open/comment/manage own PRs, run actions, watch own objects + protected branch/tag events; cannot tag, push protected branches, merge"},
 		"watcher":    {Level: 10, Description: "read-only; only observes releases (tag_created)"},
 	})
 	svc.Resource(arp.ResourceType{Type: BranchType, Stateful: true, ParentType: RepoType,
-		Description: "A branch resource (github.branch/<owner>/<repo>/<branch>). Granted to its creator; only the grant holder pushes it."})
+		Description: "A branch resource (github.branch/<owner>/<repo>/<branch>). Added to its creator's account; only accounts holding it push it."})
 	svc.Roles(BranchType, map[string]arp.Role{
 		"developer":  {Level: 20, Description: "branch owner: push/delete own non-protected branch"},
 		"maintainer": {Level: 20, Description: "branch owner (maintainer) or maintainer-level delete via repo"},
 	})
 	svc.Resource(arp.ResourceType{Type: PRType, Stateful: true, ParentType: RepoType,
-		Description: "A pull request resource (github.pr/<owner>/<repo>/<number>). Granted to its opener."})
+		Description: "A pull request resource (github.pr/<owner>/<repo>/<number>). Added to its opener's account."})
+	svc.Resource(arp.ResourceType{Type: IssueType, Stateful: true, ParentType: RepoType,
+		Description: "An issue resource (github.issue/<owner>/<repo>/<number>). Added to its author's account; event routing target for issue interactions."})
+	svc.Roles(IssueType, map[string]arp.Role{
+		"developer":  {Level: 20, Description: "issue author: comment/close/reopen own issue"},
+		"maintainer": {Level: 30, Description: "maintainer: comment/close/reopen any issue"},
+	})
 	svc.Roles(PRType, map[string]arp.Role{
 		"developer":  {Level: 20, Description: "PR owner: update/comment/close own PR"},
 		"maintainer": {Level: 30, Description: "maintainer: review/merge/comment any PR"},
@@ -208,63 +217,8 @@ func (s *Service) isProtected(owner, name, branch string) bool {
 	return false
 }
 
-// notify publishes an event for the subscribed resource ids that asked for
-// this event type. Provider does not know agents: it only knows resource ids
-// and their subscriptions. Events carry resource_id; core routes to grant holders.
-func (s *Service) notify(ctx context.Context, rt, rid, evType string, payload any) {
-	if s.poller == nil || s.poller.notify == nil {
-		return
-	}
-	base := repoBase(rid)
-	// candidate subscription keys: exact rid, or any key under the same repo base
-	// (#scope variants of github.repo/o/r), plus the base itself for child ids.
-	s.mu.Lock()
-	type target struct{ rt, rid string }
-	var targets []target
-	for key, evs := range s.events {
-		want := false
-		for _, e := range evs {
-			if e == evType {
-				want = true
-				break
-			}
-		}
-		if !want {
-			continue
-		}
-		if key == rid {
-			targets = append(targets, target{rt, rid})
-		} else if rt == RepoType && repoBase(key) == base {
-			targets = append(targets, target{RepoType, key})
-		} else if rt != RepoType && repoBase(key) == base && key == base {
-			targets = append(targets, target{rt, rid})
-		}
-	}
-	s.mu.Unlock()
-	if len(targets) == 0 {
-		// no explicit subscribers: still emit on the base repo resource so core
-		// can route by grants (default: watchers/maintainers get repo events).
-		if rt == RepoType {
-			targets = append(targets, target{RepoType, rid})
-		} else {
-			targets = append(targets, target{rt, rid})
-		}
-	}
-	seen := map[string]bool{}
-	for _, t := range targets {
-		k := t.rt + "|" + t.rid
-		if seen[k] {
-			continue
-		}
-		seen[k] = true
-		if err := s.poller.notify(ctx, t.rt, t.rid, evType, payload); err != nil {
-			slog.Warn("github-res emit event", "type", evType, "err", err)
-		}
-	}
-}
-
-// repoBase maps github.branch/<o>/<r>/<b> and github.pr/<o>/<r>/<n> to
-// github.repo/<o>/<r>; for a repo resource with #scope it strips the scope.
+// repoBase maps github.branch/<o>/<r>/<b>, github.pr/<o>/<r>/<n> and
+// github.issue/<o>/<r>/<n> to github.repo/<o>/<r>.
 func repoBase(rid string) string {
 	switch {
 	case strings.HasPrefix(rid, RepoType+"/"):
@@ -285,8 +239,47 @@ func repoBase(rid string) string {
 		if len(parts) >= 3 {
 			return RepoType + "/" + parts[0] + "/" + parts[1]
 		}
+	case strings.HasPrefix(rid, IssueType+"/"):
+		rest := strings.TrimPrefix(rid, IssueType+"/")
+		parts := strings.Split(rest, "/")
+		if len(parts) >= 3 {
+			return RepoType + "/" + parts[0] + "/" + parts[1]
+		}
 	}
 	return rid
+}
+
+// acctRepoKey is the ownership key for branches created via the ARP service:
+// per account id + repo resource id (so two accounts sharing a repo have
+// independent "my branches" lists).
+func acctRepoKey(accountID, repoRID string) string { return accountID + "\x00" + repoRID }
+
+func (s *Service) myBranches(accountID, repoRID string) []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]string(nil), s.branches[acctRepoKey(accountID, repoRID)]...)
+}
+
+func (s *Service) addMyBranch(accountID, repoRID, branch string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	k := acctRepoKey(accountID, repoRID)
+	for _, b := range s.branches[k] {
+		if b == branch {
+			return
+		}
+	}
+	s.branches[k] = append(s.branches[k], branch)
+}
+
+// hasMyBranch reports whether the account created/owns the branch in this repo.
+func (s *Service) hasMyBranch(accountID, repoRID, branch string) bool {
+	for _, b := range s.myBranches(accountID, repoRID) {
+		if b == branch {
+			return true
+		}
+	}
+	return false
 }
 
 func fileChangesToFiles(fs []FileChange) []string {
@@ -300,6 +293,10 @@ func fileChangesToFiles(fs []FileChange) []string {
 // ---------------- method args ----------------
 
 type RepoArgs struct{}
+
+type IssueCommentArgs struct {
+	Body string `json:"body" validate:"required,minlen=1,maxlen=20000"`
+}
 
 type ListBranchesArgs struct{}
 type GetBranchArgs struct {
@@ -465,13 +462,12 @@ func (s *Service) registerMethods() {
 			if ctx.Role == "maintainer" {
 				return map[string]any{"branches": brs}, nil
 			}
-			// developer (and watcher cannot reach here): own branches + protected names
-			s.mu.Lock()
+			// developer (and watcher cannot reach here): own branches (this
+			// account's) + protected names
 			mine := map[string]bool{}
-			for _, b := range s.branches[ctx.Resource] {
+			for _, b := range s.myBranches(ctx.AccountID, ctx.Resource) {
 				mine[b] = true
 			}
-			s.mu.Unlock()
 			var out []Branch
 			for _, b := range brs {
 				if mine[b.Name] || s.isProtected(owner, name, b.Name) {
@@ -529,12 +525,10 @@ func (s *Service) registerMethods() {
 			if ctx.Role == "maintainer" {
 				return map[string]any{"prs": prs}, nil
 			}
-			s.mu.Lock()
 			mine := map[string]bool{}
-			for _, b := range s.branches[ctx.Resource] {
+			for _, b := range s.myBranches(ctx.AccountID, ctx.Resource) {
 				mine[b] = true
 			}
-			s.mu.Unlock()
 			var out []PR
 			for _, p := range prs {
 				if mine[p.Head] || mine[strings.TrimPrefix(p.Author, "branch:")] {
@@ -595,9 +589,7 @@ func (s *Service) registerMethods() {
 			if ctx.Role == "maintainer" {
 				return map[string]any{"runs": runs}, nil
 			}
-			s.mu.Lock()
-			mine := append([]string(nil), s.branches[ctx.Resource]...)
-			s.mu.Unlock()
+			mine := s.myBranches(ctx.AccountID, ctx.Resource)
 			set := map[string]bool{}
 			for _, b := range mine {
 				set[b] = true
@@ -661,13 +653,11 @@ func (s *Service) registerMethods() {
 			if err := s.be.CreateBranch(owner, name, a.Name, fromSHA); err != nil {
 				return nil, arp.NewError(arp.ErrConflict, err.Error(), nil)
 			}
-			// core will grant github.branch/owner/repo/branch to the caller; record it as ours for listing/actions
+			// core adds github.branch/owner/repo/branch to the caller's account;
+			// record it as this account's branch for listing/ownership checks.
 			branchRID := BranchType + "/" + owner + "/" + name + "/" + a.Name
-			s.mu.Lock()
-			s.branches[ctx.Resource] = append(s.branches[ctx.Resource], a.Name)
-			s.branches[branchRID] = []string{a.Name}
-			s.mu.Unlock()
-			s.emitEvent(RepoType, ctx.Resource, "branch_created", map[string]any{"branch": a.Name, "owner_role": ctx.Role})
+			s.addMyBranch(ctx.AccountID, ctx.Resource, a.Name)
+			s.emitEvent(RepoType, ctx.Resource, "branch_created", map[string]any{"branch": a.Name, "owner_role": ctx.Role, "account_id": ctx.AccountID})
 			return map[string]any{"branch": a.Name, "branch_resource_id": branchRID, "protected": false}, nil
 		})
 	arp.TypedMethod(svc, BranchType, arp.Method{MethodID: "push_commits", Effect: "write", RequiredScope: "repo:write", RequiredRole: "developer",
@@ -700,14 +690,7 @@ func (s *Service) registerMethods() {
 			if s.isProtected(owner, name, a.Name) || a.Name == "main" || a.Name == "master" {
 				return nil, arp.NewError(arp.ErrForbidden, "protected/default branch cannot be deleted", map[string]any{"reason": "protected_branch", "branch": a.Name})
 			}
-			s.mu.Lock()
-			mine := false
-			for _, b := range s.branches[ctx.Resource] {
-				if b == a.Name {
-					mine = true
-				}
-			}
-			s.mu.Unlock()
+			mine := s.hasMyBranch(ctx.AccountID, ctx.Resource, a.Name)
 			if ctx.Role != "maintainer" && !mine {
 				return nil, arp.NewError(arp.ErrForbidden, "developer can only delete own branches", map[string]any{"reason": "not_branch_owner"})
 			}
@@ -732,14 +715,7 @@ func (s *Service) registerMethods() {
 			if a.Head == a.Base {
 				return nil, arp.NewError(arp.ErrInvalidArgs, "head and base must differ", nil)
 			}
-			s.mu.Lock()
-			mine := false
-			for _, b := range s.branches[ctx.Resource] {
-				if b == a.Head {
-					mine = true
-				}
-			}
-			s.mu.Unlock()
+			mine := s.hasMyBranch(ctx.AccountID, ctx.Resource, a.Head)
 			if !mine && ctx.Role != "maintainer" {
 				return nil, arp.NewError(arp.ErrForbidden, "developer may only open PRs from own branches", map[string]any{"reason": "not_branch_owner", "branch": a.Head})
 			}
@@ -933,18 +909,16 @@ func (s *Service) registerMethods() {
 		})
 
 	// ---------- notifications ----------
-	// Per-role notification resources are fixed by the proxy event dispatcher:
-	// github.repo/<o>/<r>#maintainer, #developer, #watcher. There is no
-	// per-agent subscription (watch_add/remove/clear/list were removed).
+	// There is no per-agent subscription (watch_add/remove/clear/list were
+	// removed). Events are routed by account: the provider emits events on the
+	// repo resource (and on PR/issue/branch object resources); the SDK fills
+	// account_ids from the AccountStore (every account holding that resource)
+	// and core maps account_id → agent_id. This method reports the fixed event
+	// set for the caller's role on this repo.
 	arp.TypedMethod(svc, RepoType, arp.Method{MethodID: "notify_events", Effect: "read", RequiredScope: "repo:read", RequiredRole: "watcher",
-		Description: "List the fixed event types delivered to a role resource (github.repo/<o>/<r>#<role>)."},
+		Description: "List the fixed event types delivered to an account with this role on the repository."},
 		func(ctx *arp.Ctx, a RepoArgs) (any, *arp.Error) {
 			role := ctx.Role
-			if i := strings.LastIndex(ctx.Resource, "#"); i >= 0 {
-				if r := ctx.Resource[i+1:]; r != "" {
-					role = r
-				}
-			}
 			if role != "watcher" && role != "developer" && role != "maintainer" {
 				role = ctx.Role
 			}
@@ -956,8 +930,73 @@ func (s *Service) registerMethods() {
 			return map[string]any{"resource_id": ctx.Resource, "role": role, "events": evs}, nil
 		})
 
-	// provisioning: approve → provider remembers resource_id → role (no agent identity)
+	// ---------- issue resource (object-scoped event target + basic methods) ----------
+	arp.TypedMethod(svc, IssueType, arp.Method{MethodID: "get_issue", Effect: "read", RequiredScope: "repo:read", RequiredRole: "developer",
+		Description: "Issue details (issue resource: github.issue/<owner>/<repo>/<number>)."},
+		func(ctx *arp.Ctx, a RepoArgs) (any, *arp.Error) {
+			owner, name, num, err := parseIssueID(ctx.Resource)
+			if err != nil {
+				return nil, arp.NewError(arp.ErrInvalidArgs, err.Error(), nil)
+			}
+			it, err := s.be.Issue(owner, name, num)
+			if err != nil {
+				return nil, arp.NewError(arp.ErrNotFound, err.Error(), nil)
+			}
+			cm, _ := s.be.IssueComments(owner, name, num)
+			return map[string]any{"issue": it, "comments": cm}, nil
+		})
+	arp.TypedMethod(svc, IssueType, arp.Method{MethodID: "comment_issue", Effect: "write", RequiredScope: "repo:write", RequiredRole: "developer",
+		Description: "Comment on this issue (issue resource)."},
+		func(ctx *arp.Ctx, a IssueCommentArgs) (any, *arp.Error) {
+			owner, name, num, err := parseIssueID(ctx.Resource)
+			if err != nil {
+				return nil, arp.NewError(arp.ErrInvalidArgs, err.Error(), nil)
+			}
+			c, err := s.be.CommentIssue(owner, name, num, a.Body)
+			if err != nil {
+				return nil, arp.NewError(arp.ErrNotFound, err.Error(), nil)
+			}
+			s.emitEvent(IssueType, ctx.Resource, "issue_commented", map[string]any{"number": num, "comment_id": c.ID, "body": c.Body})
+			return map[string]any{"comment": c}, nil
+		})
+	arp.TypedMethod(svc, IssueType, arp.Method{MethodID: "close_issue", Effect: "write", RequiredScope: "repo:write", RequiredRole: "developer",
+		Description: "Close this issue (issue resource)."},
+		func(ctx *arp.Ctx, a RepoArgs) (any, *arp.Error) {
+			owner, name, num, err := parseIssueID(ctx.Resource)
+			if err != nil {
+				return nil, arp.NewError(arp.ErrInvalidArgs, err.Error(), nil)
+			}
+			it, err := s.be.SetIssueState(owner, name, num, "closed")
+			if err != nil {
+				return nil, arp.NewError(arp.ErrNotFound, err.Error(), nil)
+			}
+			s.emitEvent(IssueType, ctx.Resource, "issue_closed", map[string]any{"number": num})
+			return map[string]any{"issue": it}, nil
+		})
+	arp.TypedMethod(svc, IssueType, arp.Method{MethodID: "reopen_issue", Effect: "write", RequiredScope: "repo:write", RequiredRole: "developer",
+		Description: "Reopen this issue (issue resource)."},
+		func(ctx *arp.Ctx, a RepoArgs) (any, *arp.Error) {
+			owner, name, num, err := parseIssueID(ctx.Resource)
+			if err != nil {
+				return nil, arp.NewError(arp.ErrInvalidArgs, err.Error(), nil)
+			}
+			it, err := s.be.SetIssueState(owner, name, num, "open")
+			if err != nil {
+				return nil, arp.NewError(arp.ErrNotFound, err.Error(), nil)
+			}
+			s.emitEvent(IssueType, ctx.Resource, "issue_reopened", map[string]any{"number": num})
+			return map[string]any{"issue": it}, nil
+		})
+
+	// provisioning (account model): core sends account_id + resource; the SDK
+	// records the resource on the account's resource list (creating the account
+	// if account_id is empty) and resolves ctx.Role per invoke from it. The
+	// provider never sees agent ids.
 	arp.Provision(svc, RepoType, func(ctx *arp.Ctx, a arp.ProvisionArgs) (arp.ProvisionResult, *arp.Error) {
+		if a.ResourceID == "" {
+			// account registration only (no resource yet): just ensure the account
+			return arp.ProvisionResult{OK: true, AccountID: a.AccountID}, nil
+		}
 		owner, name, _, err := ParseRepoID(a.ResourceID)
 		if err != nil {
 			return arp.ProvisionResult{}, arp.NewError(arp.ErrInvalidArgs, err.Error(), nil)
@@ -967,21 +1006,34 @@ func (s *Service) registerMethods() {
 		}
 		// make sure the repo state is known locally
 		s.states(owner, name)
-		return arp.ProvisionResult{OK: true, ResourceID: a.ResourceID,
+		return arp.ProvisionResult{OK: true, AccountID: a.AccountID, ResourceID: a.ResourceID,
 			Details: map[string]any{"repo": owner + "/" + name, "role": a.Role}}, nil
 	})
 	arp.Provision(svc, BranchType, func(ctx *arp.Ctx, a arp.ProvisionArgs) (arp.ProvisionResult, *arp.Error) {
-		// core grants a branch resource to the creator; nothing to register besides role
-		if _, _, _, err := parseBranchID(a.ResourceID); err != nil {
-			return arp.ProvisionResult{}, arp.NewError(arp.ErrInvalidArgs, err.Error(), nil)
+		// core adds a branch resource to the creator's account; nothing to
+		// register besides the account resource entry done by the SDK.
+		if a.ResourceID != "" {
+			if _, _, _, err := parseBranchID(a.ResourceID); err != nil {
+				return arp.ProvisionResult{}, arp.NewError(arp.ErrInvalidArgs, err.Error(), nil)
+			}
 		}
-		return arp.ProvisionResult{OK: true, ResourceID: a.ResourceID, Details: map[string]any{"role": a.Role}}, nil
+		return arp.ProvisionResult{OK: true, AccountID: a.AccountID, ResourceID: a.ResourceID, Details: map[string]any{"role": a.Role}}, nil
 	})
 	arp.Provision(svc, PRType, func(ctx *arp.Ctx, a arp.ProvisionArgs) (arp.ProvisionResult, *arp.Error) {
-		if _, _, _, err := parsePRID(a.ResourceID); err != nil {
-			return arp.ProvisionResult{}, arp.NewError(arp.ErrInvalidArgs, err.Error(), nil)
+		if a.ResourceID != "" {
+			if _, _, _, err := parsePRID(a.ResourceID); err != nil {
+				return arp.ProvisionResult{}, arp.NewError(arp.ErrInvalidArgs, err.Error(), nil)
+			}
 		}
-		return arp.ProvisionResult{OK: true, ResourceID: a.ResourceID, Details: map[string]any{"role": a.Role}}, nil
+		return arp.ProvisionResult{OK: true, AccountID: a.AccountID, ResourceID: a.ResourceID, Details: map[string]any{"role": a.Role}}, nil
+	})
+	arp.Provision(svc, IssueType, func(ctx *arp.Ctx, a arp.ProvisionArgs) (arp.ProvisionResult, *arp.Error) {
+		if a.ResourceID != "" {
+			if _, _, _, err := parseIssueID(a.ResourceID); err != nil {
+				return arp.ProvisionResult{}, arp.NewError(arp.ErrInvalidArgs, err.Error(), nil)
+			}
+		}
+		return arp.ProvisionResult{OK: true, AccountID: a.AccountID, ResourceID: a.ResourceID, Details: map[string]any{"role": a.Role}}, nil
 	})
 }
 
@@ -1006,6 +1058,19 @@ func parseBranchID(rid string) (owner, name, branch string, err error) {
 		return "", "", "", fmt.Errorf("invalid github.branch resource id %q (want github.branch/<owner>/<repo>/<branch>)", rid)
 	}
 	return parts[0], parts[1], strings.Join(parts[2:], "/"), nil
+}
+
+func parseIssueID(rid string) (owner, name string, number int, err error) {
+	rest := strings.TrimPrefix(rid, IssueType+"/")
+	parts := strings.Split(rest, "/")
+	if len(parts) < 3 || parts[0] == "" || parts[1] == "" {
+		return "", "", 0, fmt.Errorf("invalid github.issue resource id %q (want github.issue/<owner>/<repo>/<number>)", rid)
+	}
+	_, e := fmt.Sscanf(parts[2], "%d", &number)
+	if e != nil || number <= 0 {
+		return "", "", 0, fmt.Errorf("invalid issue number in %q", rid)
+	}
+	return parts[0], parts[1], number, nil
 }
 
 func parsePRID(rid string) (owner, name string, number int, err error) {
