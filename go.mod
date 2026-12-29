@@ -3,7 +3,7 @@ module github.com/easydev-org/easy-agent-github-res
 go 1.24
 
 require (
-	github.com/easydev-org/easy-agent-core v0.0.15
+	github.com/easydev-org/easy-agent-core v0.0.16
 	github.com/graphql-go/graphql v0.8.1
 	github.com/nats-io/nats.go v1.39.1
 	modernc.org/sqlite v1.34.5
